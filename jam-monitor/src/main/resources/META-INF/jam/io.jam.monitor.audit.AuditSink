@@ -1,0 +1,2 @@
+logging=io.jam.monitor.audit.LoggingAuditSink
+memory=io.jam.monitor.audit.InMemoryAuditSink

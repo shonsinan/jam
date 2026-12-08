@@ -1,0 +1,22 @@
+{
+  "id": "workspace",
+  "name": "Workspace Capability",
+  "version": "0.1.0",
+  "entryClass": "io.jam.examples.WorkspaceCapability",
+  "isolation": "IN_PROCESS",
+  "permissions": [
+    "session:read",
+    "memory:read",
+    "memory:write",
+    "model:call",
+    "tool:invoke:calculator",
+    "event:subscribe"
+  ],
+  "hooks": [
+    "onSessionStart",
+    "onSessionEnd"
+  ],
+  "actions": [
+    "summarizeWorkspace"
+  ]
+}

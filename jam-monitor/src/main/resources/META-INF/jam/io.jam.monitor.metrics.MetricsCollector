@@ -1,0 +1,2 @@
+noop=io.jam.monitor.metrics.NoopMetricsCollector
+simple=io.jam.monitor.metrics.SimpleMetricsCollector

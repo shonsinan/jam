@@ -1,0 +1,96 @@
+jam:
+  application:
+    name: jam-demo
+  extension:
+    dir: ./ext
+  agent:
+    default:
+      name: default
+      system-prompt: "You are a helpful agent. Use tools when they help."
+      model:
+        id: standard
+        provider: openai
+        name: deepseek-v4
+        temperature: 0.2
+        max-tokens: 4096
+        base-url: https://xxxx.com/api/v1
+        api-key: xxxxxxxxxxxxxxxxxxxxx
+        tags:
+          - fast
+          - cheap
+          - tool-use
+          - default
+        context-window: 32768
+        priority: 0
+      models:
+        - id: deep
+          provider: openai
+          name: deepseek-v4
+          temperature: 0.1
+          max-tokens: 8192
+          base-url: https://xxxxx.com/api/v1
+          api-key: xxxxxx
+          tags:
+            - reasoning
+            - strong
+            - tool-use
+            - long-context
+          context-window: 32768
+          priority: 10
+      routing:
+        mode: auto
+        fallback: standard
+        long-context-threshold: 4000
+      tools:
+        - calculator
+        - weather
+        - echo
+        - web_search
+        - shell
+        - memory_write
+        - memory_search
+        - memory_forget
+      max-steps: 8
+      # Sandbox security level: local (full access), workspace (restricted to workspace dir), cloud (no file/shell access)
+      sandbox-level: local
+      workspace-dir: ${user.dir}
+      # Headless approval policy: deny (default), allow (for CI/automation)
+      headless-approval-policy: deny
+      capabilities:
+        - workspace
+  logic:
+    enabled: true
+    engine: default
+    intent: rule
+    rules: default
+    context: default
+    loop: default
+    scorer: default
+    answer-threshold: 0.5
+    max-context-messages: 24
+    execution:
+      mode: auto
+      max-actions: 24
+      max-revisions: 2
+      candidates-easy: 2
+      candidates-medium: 4
+      candidates-hard: 8
+      max-candidates: 8
+  memory:
+    enabled: true
+    store: persistent
+    scope: default
+    resident-budget: 600
+    window: 20
+  ui:
+    type: desktop
+    host: 127.0.0.1
+    port: 8090
+  capability:
+    mode: PERMISSIVE
+    whitelist: []
+    audit:
+      sink: logging
+  monitor:
+    metrics: simple
+    tracer: noop

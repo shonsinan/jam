@@ -1,0 +1,2 @@
+mock=io.jam.llm.mock.MockLlmProvider
+openai=io.jam.llm.openai.OpenAiLlmProvider

@@ -1,0 +1,2 @@
+default=io.jam.orchestrator.route.DefaultAgentRouter
+auto=io.jam.orchestrator.route.AutoAgentRouter

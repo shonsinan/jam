@@ -1,0 +1,2 @@
+audit=io.jam.proxy.builtin.AuditInterceptor
+metrics=io.jam.proxy.builtin.MetricsInterceptor

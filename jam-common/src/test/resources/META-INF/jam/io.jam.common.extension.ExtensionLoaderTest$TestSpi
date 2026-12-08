@@ -1,0 +1,2 @@
+hello=io.jam.common.extension.ExtensionLoaderTest$HelloExtension
+wrapper=io.jam.common.extension.ExtensionLoaderTest$WrapperExtension
