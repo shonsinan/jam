@@ -177,7 +177,27 @@ public class OpenAiChatModel implements ChatModel {
         return result;
     }
 
-    private ChatResponse parse(String body) {
+    /**
+     * Normalizes OpenAI usage to four fields: prompt_tokens includes cache reads, so
+     * cached_tokens is subtracted into cache_read (OpenAI does not report cache creation).
+     */
+    static Usage parseUsage(JsonNode usageNode) {
+        if (usageNode == null || usageNode.isMissingNode() || !usageNode.isObject()) {
+            return Usage.empty();
+        }
+        int promptTotal = usageNode.path("prompt_tokens").asInt(0);
+        int completion = usageNode.path("completion_tokens").asInt(0);
+        // DeepSeek style: prompt_cache_hit_tokens / prompt_cache_miss_tokens
+        int cacheHit = usageNode.path("prompt_cache_hit_tokens").asInt(-1);
+        if (cacheHit >= 0) {
+            return new Usage(Math.max(0, promptTotal - cacheHit), completion, cacheHit, 0);
+        }
+        // OpenAI style: prompt_tokens_details.cached_tokens
+        int cached = usageNode.path("prompt_tokens_details").path("cached_tokens").asInt(0);
+        return new Usage(Math.max(0, promptTotal - cached), completion, cached, 0);
+    }
+
+    ChatResponse parse(String body) {
         try {
             JsonNode root = mapper.readTree(body);
             JsonNode choice = root.path("choices").path(0);
@@ -191,10 +211,7 @@ public class OpenAiChatModel implements ChatModel {
                         call.path("function").path("arguments").asText()));
             }
             String finishReason = choice.path("finish_reason").asText("stop");
-            JsonNode usageNode = root.path("usage");
-            Usage usage = new Usage(usageNode.path("prompt_tokens").asInt(0),
-                    usageNode.path("completion_tokens").asInt(0));
-            return new ChatResponse(content, calls, finishReason, usage);
+            return new ChatResponse(content, calls, finishReason, parseUsage(root.path("usage")));
         } catch (Exception e) {
             throw new RpcException("Failed to parse model response", e);
         }

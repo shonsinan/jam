@@ -43,8 +43,23 @@ public final class ConfigValidator {
         if (agent.maxSteps <= 0) {
             throw new IllegalArgumentException("jam.agent.default.max-steps must be positive");
         }
+        String permission = StringUtils.isBlank(agent.toolPermission)
+                ? "read" : agent.toolPermission.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!permission.equals("read") && !permission.equals("write")
+                && !permission.equals("irreversible")) {
+            throw new IllegalArgumentException(
+                    "jam.agent.default.tool-permission must be 'read', 'write' or 'irreversible'");
+        }
         if (config.memory != null && config.memory.residentBudget <= 0) {
             throw new IllegalArgumentException("jam.memory.resident-budget must be positive");
+        }
+        if (config.skills != null) {
+            String skillsMode = StringUtils.isBlank(config.skills.mode)
+                    ? "lenient" : config.skills.mode.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!skillsMode.equals("strict") && !skillsMode.equals("lenient")) {
+                throw new IllegalArgumentException(
+                        "jam.skills.mode must be 'strict' or 'lenient'");
+            }
         }
         if (config.logic != null && config.logic.execution != null) {
             ExecutionConfig execution = config.logic.execution;

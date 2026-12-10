@@ -43,12 +43,12 @@ public class DefaultActionExecutor implements ActionExecutor {
             attrs.put(ATTR_MEMORY_SCOPE, context.memoryScope());
         }
         attrs.putAll(context.sandboxAttrs());
-        ToolContext toolContext = new ToolContext(context.sessionId(), attrs);
+        ToolContext toolContext = new ToolContext(context.sessionId(), attrs, context.toolPermission());
         LOG.debug("executeTool tool={} sessionId={} memoryScope={} attrs={}",
                 toolName, context.sessionId(), context.memoryScope(), attrs);
         ToolResult result = context.toolInvoker().invoke(
                 String.valueOf(toolName), arguments, toolContext);
-        return result.success() ? ActionResult.ok(result.content()) : ActionResult.error(result.error());
+        return result.success() ? ActionResult.ok(result.content()) : ActionResult.error(result.recoveryText());
     }
 
     private ActionResult executeModel(ExecutionContext context) {

@@ -11,6 +11,9 @@ public class JamConfig {
     public CapabilityConfig capability = new CapabilityConfig();
     public LogicConfig logic = new LogicConfig();
     public MemoryConfig memory = new MemoryConfig();
+    public KnowledgeConfig knowledge = new KnowledgeConfig();
+    public McpConfig mcp = new McpConfig();
     public MonitorConfig monitor = new MonitorConfig();
+    public SkillsConfig skills = new SkillsConfig();
     public UiConfig ui = new UiConfig();
 }

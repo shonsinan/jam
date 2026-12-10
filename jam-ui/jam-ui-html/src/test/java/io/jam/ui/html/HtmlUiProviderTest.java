@@ -58,6 +58,16 @@ class HtmlUiProviderTest {
             assertEquals(200, activated.statusCode());
             assertTrue(activated.body().contains("features=[web-search]"));
 
+            HttpResponse<String> imported = client.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/knowledge/import"))
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString("{\"path\":\"D:\\\\manual.pdf\"}"))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, imported.statusCode());
+            assertTrue(imported.body().contains("D:\\\\manual.pdf"));
+            assertTrue(imported.body().contains("\"chunks\":3"));
+
             HttpResponse<String> index = client.send(
                     HttpRequest.newBuilder(URI.create(base + "/")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -105,6 +115,21 @@ class HtmlUiProviderTest {
         @Override
         public Object invokeAction(String capabilityId, String action, Map<String, Object> arguments) {
             return "ok";
+        }
+
+        @Override
+        public String importKnowledgeDocument(String path) {
+            return "已导入 " + path;
+        }
+
+        @Override
+        public int knowledgeChunkCount() {
+            return 3;
+        }
+
+        @Override
+        public List<String> knowledgeSupportedExtensions() {
+            return List.of("md", "pdf");
         }
 
         @Override

@@ -4,6 +4,7 @@ import io.jam.logic.intent.Intent;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Tiered execution policy. Tool tasks stay on a single trajectory (sampling and self-check hurt
@@ -16,15 +17,39 @@ public class DefaultExecutionPolicy implements ExecutionPolicy {
             "推理", "证明", "设计", "规划", "分析", "比较", "算法", "架构", "方案",
             "prove", "reason", "design", "plan", "architect", "compare", "algorithm");
 
-    private final String mode;
-    private final int maxActions;
-    private final int maxRevisions;
-    private final int easyCandidates;
-    private final int mediumCandidates;
-    private final int hardCandidates;
-    private final int maxCandidates;
+    private String mode = "auto";
+    private int maxActions = 10;
+    private int maxRevisions = 2;
+    private int easyCandidates = 1;
+    private int mediumCandidates = 2;
+    private int hardCandidates = 3;
+    private int maxCandidates = 3;
+
+    /** SPI no-arg constructor; call {@link #configure(Map)} before use. */
+    public DefaultExecutionPolicy() {
+    }
 
     public DefaultExecutionPolicy(String mode, int maxActions, int maxRevisions,
+            int easyCandidates, int mediumCandidates, int hardCandidates, int maxCandidates) {
+        configure(mode, maxActions, maxRevisions, easyCandidates, mediumCandidates, hardCandidates, maxCandidates);
+    }
+
+    /** Pulls execution parameters from the component map populated by the assembler. */
+    @SuppressWarnings("unchecked")
+    public void configure(Map<String, Object> components) {
+        Object config = components.get("executionConfig");
+        if (config instanceof Map<?, ?> exec) {
+            mode = stringOr(exec, "mode", mode);
+            maxActions = intOr(exec, "maxActions", maxActions);
+            maxRevisions = intOr(exec, "maxRevisions", maxRevisions);
+            easyCandidates = intOr(exec, "candidatesEasy", easyCandidates);
+            mediumCandidates = intOr(exec, "candidatesMedium", mediumCandidates);
+            hardCandidates = intOr(exec, "candidatesHard", hardCandidates);
+            maxCandidates = intOr(exec, "maxCandidates", maxCandidates);
+        }
+    }
+
+    private void configure(String mode, int maxActions, int maxRevisions,
             int easyCandidates, int mediumCandidates, int hardCandidates, int maxCandidates) {
         this.mode = mode == null || mode.isBlank() ? "auto" : mode;
         this.maxActions = Math.max(1, maxActions);
@@ -33,6 +58,25 @@ public class DefaultExecutionPolicy implements ExecutionPolicy {
         this.mediumCandidates = Math.max(1, mediumCandidates);
         this.hardCandidates = Math.max(1, hardCandidates);
         this.maxCandidates = Math.max(1, maxCandidates);
+    }
+
+    private static String stringOr(Map<?, ?> map, String key, String fallback) {
+        Object v = map.get(key);
+        return v == null ? fallback : v.toString();
+    }
+
+    private static int intOr(Map<?, ?> map, String key, int fallback) {
+        Object v = map.get(key);
+        if (v instanceof Number n) {
+            return n.intValue();
+        }
+        if (v != null) {
+            try {
+                return Integer.parseInt(v.toString());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return fallback;
     }
 
     @Override

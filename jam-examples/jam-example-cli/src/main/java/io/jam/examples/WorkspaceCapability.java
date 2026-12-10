@@ -85,7 +85,7 @@ public class WorkspaceCapability implements AgentCapability {
         @Override
         public String parametersJson() {
             return """
-                    {"type":"object","properties":{"sessionId":{"type":"string","description":"session id"}}}
+                    {"type":"object","properties":{"sessionId":{"type":"string","description":"session id","default":"default"}}}
                     """;
         }
 

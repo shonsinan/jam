@@ -14,6 +14,7 @@ import io.jam.memory.MemoryRecord;
 import io.jam.memory.MemoryStore;
 import io.jam.tool.ToolContext;
 import io.jam.tool.ToolInvoker;
+import io.jam.tool.ToolPermission;
 import io.jam.tool.ToolResult;
 
 import java.util.ArrayList;
@@ -66,7 +67,11 @@ public class DefaultAgentControl implements AgentControl {
 
     @Override
     public ToolResult invokeTool(String toolName, Map<String, Object> arguments, String sessionId) {
-        return toolInvoker.invoke(toolName, arguments, ToolContext.of(sessionId));
+        AgentSession session = sessionId == null ? null : sessions.get(sessionId);
+        ToolPermission permission = session != null
+                ? session.getToolPermission()
+                : runtime.getDefinition().getToolPermission();
+        return toolInvoker.invoke(toolName, arguments, ToolContext.of(sessionId, permission));
     }
 
     @Override

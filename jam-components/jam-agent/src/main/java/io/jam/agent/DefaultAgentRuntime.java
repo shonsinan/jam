@@ -52,12 +52,16 @@ import io.jam.orchestrator.route.RoutedModel;
 import io.jam.orchestrator.route.RoutingContext;
 import io.jam.tool.ToolDescriptor;
 import io.jam.tool.ToolInvoker;
+import io.jam.tool.ToolPermission;
 import io.jam.tool.Tool;
 import io.jam.ui.InteractionHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -148,7 +152,8 @@ public class DefaultAgentRuntime implements AgentRuntime {
     }
 
     public void setModels(Map<String, ChatModel> models) {
-        this.models = models == null ? Map.of() : Map.copyOf(models);
+        // Preserve insertion order: the router's last-resort "first entry" must be deterministic
+        this.models = models == null ? Map.of() : new LinkedHashMap<>(models);
     }
 
     public void setModelProfiles(Map<String, ModelProfile> modelProfiles) {
@@ -184,6 +189,66 @@ public class DefaultAgentRuntime implements AgentRuntime {
     }
 
     /**
+     * Bulk dependency injection called by the assembler through the {@link AgentRuntime}
+     * interface, so no cast to this concrete class is needed. Each key is a component role
+     * name; missing keys are silently skipped, keeping the runtime usable in minimal setups.
+     */
+    @Override
+    @SuppressWarnings("unchecked")
+    public void configure(Map<String, Object> components) {
+        setDefinition(getOr(components, "definition", AgentDefinition.class, this.definition));
+        setEventBus(getOr(components, "eventBus", EventBus.class, null));
+        setMemoryStore(getOr(components, "memoryStore", MemoryStore.class, null));
+        setContextAssembler(getOr(components, "contextAssembler", ContextAssembler.class, null));
+        setToolInvoker(getOr(components, "toolInvoker", ToolInvoker.class, null));
+        setPlanner(getOr(components, "planner", Planner.class, null));
+        setActionExecutor(getOr(components, "actionExecutor", ActionExecutor.class, null));
+        setReflector(getOr(components, "reflector", Reflector.class, null));
+        setRouter(getOr(components, "router", AgentRouter.class, null));
+        Object modelsObj = components.get("models");
+        if (modelsObj instanceof Map<?, ?> models) {
+            setModels((Map<String, ChatModel>) models);
+        }
+        Object profilesObj = components.get("modelProfiles");
+        if (profilesObj instanceof Map<?, ?> profiles) {
+            setModelProfiles((Map<String, ModelProfile>) profiles);
+        }
+        setLogicEngine(getOr(components, "logicEngine", LogicEngine.class, null));
+        setVerifier(getOr(components, "verifier", Verifier.class, null));
+        Object selector = components.get("answerSelector");
+        if (selector instanceof AnswerSelector as) {
+            setAnswerSelector(as);
+        }
+        Object policy = components.get("executionPolicy");
+        if (policy instanceof ExecutionPolicy ep) {
+            setExecutionPolicy(ep);
+        }
+        // Config scalars: pulled from the component map when present, keeping the assembler
+        // free of casts to the concrete runtime class.
+        Object threshold = components.get("longContextThreshold");
+        if (threshold instanceof Number n) {
+            setLongContextThreshold(n.intValue());
+        }
+        Object fallback = components.get("fallbackModel");
+        if (fallback instanceof String s) {
+            setFallbackModel(s);
+        }
+        Object scope = components.get("memoryScope");
+        if (scope instanceof String s) {
+            setMemoryScope(s);
+        }
+        Object budget = components.get("residentBudget");
+        if (budget instanceof Number n) {
+            setResidentBudget(n.intValue());
+        }
+    }
+
+    private static <T> T getOr(Map<String, Object> map, String key, Class<T> type, T fallback) {
+        Object value = map.get(key);
+        return type.isInstance(value) ? type.cast(value) : fallback;
+    }
+
+    /**
      * Derives the memory scope for this request. When a userId is present it is combined with the
      * configured scope as {@code "user-<userId>"} so that semantic facts and episodes are isolated
      * per user. A blank userId falls back to the configured scope (shared memory).
@@ -209,6 +274,12 @@ public class DefaultAgentRuntime implements AgentRuntime {
         }
 
         boolean freshSession = session.getHistory().isEmpty();
+        if (request.toolPermission() != null) {
+            session.setToolPermission(request.toolPermission());
+        } else if (freshSession) {
+            session.setToolPermission(definition.getToolPermission());
+        }
+        ToolPermission toolPermission = session.getToolPermission();
         if (freshSession) {
             publish(TOPIC_SESSION_START, session.getId(), request.input());
         }
@@ -336,9 +407,15 @@ public class DefaultAgentRuntime implements AgentRuntime {
         routing.put("estimatedTokens", estimatedTokens);
         publish(TOPIC_LOGIC_DECISION, session.getId(), routing);
 
-        List<ToolSpec> specs = descriptors.stream()
-                .map(descriptor -> ToolSpec.of(descriptor.name(), descriptor.description(), descriptor.parametersJson()))
-                .toList();
+        // Tool stub lazy-loading (ch05): beyond the threshold, advertise stubs to keep the
+        // static prefix small; full schemas are injected into the history tail on first call
+        Set<String> stubbedTools = new HashSet<>();
+        List<ToolSpec> specs = buildSpecs(descriptors, definition.getToolStubThreshold(), stubbedTools);
+        if (!stubbedTools.isEmpty()) {
+            LOG.info("tool stub lazy-loading: {} tools stubbed beyond threshold {}. stubs={} sessionId={}",
+                    stubbedTools.size(), definition.getToolStubThreshold(), stubbedTools, session.getId());
+        }
+        Set<String> loadedStubTools = new HashSet<>();
 
         int steps = 0;
         int revisions = 0;
@@ -347,22 +424,85 @@ public class DefaultAgentRuntime implements AgentRuntime {
         boolean toolUsed = false;
         boolean hadError = false;
         boolean verificationFailed = false;
+        // Stall detection: signatures of recent per-step tool results (name + output)
+        int stallLimit = definition.getStallLimit();
+        Deque<String> recentToolSignatures = new ArrayDeque<>();
+        // Global time budget: 0 means no limit (checked with monotonic clock)
+        long totalTimeoutSeconds = definition.getTotalTimeoutSeconds();
+        long runStartNanos = System.nanoTime();
+        // Per-session usage ledger: cache hit rate and weighted cost are accountable (ch05)
+        SessionUsageLedger usageLedger = new SessionUsageLedger();
         while (steps < maxSteps) {
+            if (totalTimeoutSeconds > 0
+                    && (System.nanoTime() - runStartNanos) / 1_000_000_000L >= totalTimeoutSeconds) {
+                LOG.warn("global time budget exhausted ({}s), exit loop. sessionId={} steps={}",
+                        totalTimeoutSeconds, session.getId(), steps);
+                if (answer == null) {
+                    answer = "已达到全局时间预算（" + totalTimeoutSeconds + "s），未得到最终回复";
+                }
+                finishReason = "timeout_budget";
+                break;
+            }
             steps++;
             publish(TOPIC_BEFORE_MODEL_CALL, session.getId(), Map.of("step", steps));
-            ChatResponse response = model.chat(ChatRequest.builder()
+            ChatResponse response = callModelWithRetry(model, ChatRequest.builder()
                     .messages(messages)
                     .tools(specs)
                     .model(modelOptions.model())
                     .temperature(modelOptions.temperature())
                     .maxTokens(modelOptions.maxTokens())
-                    .build());
+                    .build(), session.getId(), steps);
+            if (response == null) {
+                // Retries exhausted on the routed model — degrade to the fallback tier when one
+                // is configured, differs from the current model, and time budget remains.
+                ChatModel fallback = resolveFallbackModel(model);
+                if (fallback != null && timeBudgetRemains(runStartNanos, totalTimeoutSeconds)) {
+                    LOG.warn("degrading to fallback model '{}' after retries exhausted. sessionId={} step={}",
+                            fallbackModel, session.getId(), steps);
+                    publish("model_fallback", session.getId(), Map.of(
+                            "step", steps, "to", fallbackModel));
+                    model = fallback;
+                    response = callModelWithRetry(model, ChatRequest.builder()
+                            .messages(messages)
+                            .tools(specs)
+                            .model(modelOptions.model())
+                            .temperature(modelOptions.temperature())
+                            .maxTokens(modelOptions.maxTokens())
+                            .build(), session.getId(), steps);
+                }
+                if (response == null) {
+                    // Controlled exit instead of crashing the loop and losing the trajectory.
+                    answer = "模型调用失败（已按策略重试），本次运行结束";
+                    finishReason = "model_error";
+                    LOG.error("model call failed after retries, exit loop. sessionId={} steps={}",
+                            session.getId(), steps);
+                    break;
+                }
+            }
             publish(TOPIC_AFTER_MODEL_CALL, session.getId(), response);
+            usageLedger.record(response.usage());
+            publish("cache.usage", session.getId(), usageLedger.snapshot());
 
             if (response.hasToolCalls()) {
                 messages.add(Message.assistant(response.content(), response.toolCalls()));
+                List<String> stepResults = new ArrayList<>();
                 for (ToolCall call : response.toolCalls()) {
-                    Map<String, Object> arguments = parseArguments(call.arguments());
+                    ParsedArguments parsed = parseArguments(call.arguments());
+                    if (parsed.error() != null) {
+                        // Dirty response: malformed JSON arguments. Feed the parse error back
+                        // as a tool execution error so the model can fix the arguments itself.
+                        String content = "ERROR: 工具参数不是合法 JSON: " + parsed.error();
+                        LOG.warn("malformed tool arguments, feeding back to model. tool={} sessionId={} error={}",
+                                call.name(), session.getId(), parsed.error());
+                        toolUsed = true;
+                        hadError = true;
+                        stepResults.add(call.name() + "\n" + content);
+                        messages.add(Message.tool(call.id(), call.name(), content));
+                        publish(TOPIC_TOOL_AFTER, session.getId(), Map.of("tool", call.name(), "result", content));
+                        answer = content;
+                        continue;
+                    }
+                    Map<String, Object> arguments = parsed.arguments();
                     Map<String, Object> params = new LinkedHashMap<>();
                     params.put("tool", call.name());
                     params.put("arguments", arguments);
@@ -374,8 +514,32 @@ public class DefaultAgentRuntime implements AgentRuntime {
                         String content = "ERROR: " + denied.output();
                         toolUsed = true;
                         hadError = true;
+                        stepResults.add(call.name() + "\n" + content);
                         messages.add(Message.tool(call.id(), call.name(), content));
                         publish(TOPIC_TOOL_AFTER, session.getId(), Map.of("tool", call.name(), "result", content));
+                        answer = content;
+                        continue;
+                    }
+
+                    // Lazy-loaded stub (ch05): its full schema was withheld from the prefix.
+                    // On first call, inject the schema into the history tail and ask the model
+                    // to re-call — the prefix bytes stay intact, only the tail grows.
+                    if (stubbedTools.contains(call.name()) && loadedStubTools.add(call.name())) {
+                        String schema = descriptors.stream()
+                                .filter(d -> d.name().equals(call.name()))
+                                .findFirst()
+                                .map(ToolDescriptor::parametersJson)
+                                .orElse("{}");
+                        String content = "工具 '" + call.name() + "' 为延迟加载工具，完整参数定义已注入："
+                                + schema + "。请参照定义重新发起调用。";
+                        LOG.info("lazy-loading stub tool, full schema injected. tool={} sessionId={}",
+                                call.name(), session.getId());
+                        messages.add(Message.system(content));
+                        stepResults.add(call.name() + "\n" + content);
+                        messages.add(Message.tool(call.id(), call.name(),
+                                "完整定义已加载，请重新调用 " + call.name()));
+                        publish(TOPIC_TOOL_AFTER, session.getId(), Map.of(
+                                "tool", call.name(), "result", content, "stubLoaded", true));
                         answer = content;
                         continue;
                     }
@@ -398,6 +562,7 @@ public class DefaultAgentRuntime implements AgentRuntime {
                                 String content = "Headless mode: tool '" + call.name()
                                         + "' requires approval but no interaction handler is available. "
                                         + "Execution blocked (policy=deny).";
+                                stepResults.add(call.name() + "\n" + content);
                                 messages.add(Message.tool(call.id(), call.name(), content));
                                 publish(TOPIC_TOOL_AFTER, session.getId(),
                                         Map.of("tool", call.name(), "result", content,
@@ -421,6 +586,7 @@ public class DefaultAgentRuntime implements AgentRuntime {
                                 String content = "用户拒绝了工具执行: " + call.name();
                                 LOG.info("tool execution denied by user tool={} sessionId={}",
                                         call.name(), session.getId());
+                                stepResults.add(call.name() + "\n" + content);
                                 messages.add(Message.tool(call.id(), call.name(), content));
                                 publish(TOPIC_TOOL_AFTER, session.getId(),
                                         Map.of("tool", call.name(), "result", content, "denied", true));
@@ -435,15 +601,37 @@ public class DefaultAgentRuntime implements AgentRuntime {
 
                     ActionResult action = actionExecutor.execute(
                             new PlanStep(steps, "tool", call.name(), params),
-                            new ExecutionContext(session.getId(), messages, descriptors, toolInvoker, model, effectiveScope, sandboxAttrs));
+                            new ExecutionContext(session.getId(), messages, descriptors, toolInvoker, model,
+                                    effectiveScope, sandboxAttrs, toolPermission));
                     LOG.debug("tool executed name={} sessionId={} effectiveScope={} success={}",
                             call.name(), session.getId(), effectiveScope, action.success());
                     String content = action.success() ? action.output() : "ERROR: " + action.output();
+                    content = externalizeLongResult(session.getId(), call.name(), content);
                     toolUsed = true;
                     hadError = hadError || !action.success();
+                    stepResults.add(call.name() + "\n" + content);
                     messages.add(Message.tool(call.id(), call.name(), content));
                     publish(TOPIC_TOOL_AFTER, session.getId(), Map.of("tool", call.name(), "result", content));
                     answer = content;
+                }
+
+                // Stall detection (no_progress exit): if the last stallLimit steps produced
+                // identical tool results, the task is not progressing — exit the loop early
+                // instead of burning the remaining step budget.
+                if (stallLimit > 0 && !stepResults.isEmpty()) {
+                    String signature = String.join("\n--\n", stepResults);
+                    recentToolSignatures.addLast(signature);
+                    if (recentToolSignatures.size() > stallLimit) {
+                        recentToolSignatures.pollFirst();
+                    }
+                    if (recentToolSignatures.size() >= stallLimit
+                            && recentToolSignatures.stream().allMatch(s -> s.equals(signature))) {
+                        LOG.warn("no progress detected: last {} steps returned identical tool results, "
+                                        + "exiting loop early. sessionId={} steps={}",
+                                stallLimit, session.getId(), steps);
+                        finishReason = "no_progress";
+                        break;
+                    }
                 }
                 finishReason = "tool_calls";
                 continue;
@@ -518,6 +706,7 @@ public class DefaultAgentRuntime implements AgentRuntime {
             finishReason = "verification_failed";
         }
 
+        LOG.info("session usage summary sessionId={} {}", session.getId(), usageLedger.snapshot());
         persist(session, request.input(), answer);
         publish(TOPIC_SESSION_END, session.getId(), answer);
         return new AgentResponse(session.getId(), answer, messages, steps, finishReason);
@@ -633,16 +822,160 @@ public class DefaultAgentRuntime implements AgentRuntime {
                 "assistant", answer, System.currentTimeMillis(), Map.of()));
     }
 
-    private Map<String, Object> parseArguments(String json) {
+    /** Result of parsing tool-call arguments: either the parsed map or the parse error text. */
+    private record ParsedArguments(Map<String, Object> arguments, String error) {
+    }
+
+    private static final int MODEL_MAX_ATTEMPTS = 3;
+    private static final long MODEL_RETRY_BASE_DELAY_MS = 500;
+    private static final long MODEL_RETRY_MAX_DELAY_MS = 8000;
+    private static final double MODEL_RETRY_JITTER = 0.3;
+
+    /**
+     * Calls the model with bounded retries. Transient failures (connection reset, 502/503,
+     * rate limit 429, timeouts) are retried with exponential backoff + jitter; permanent
+     * failures are not retried. Returns null when all attempts failed — the caller exits
+     * the loop with finishReason "model_error" instead of throwing.
+     */
+    private ChatResponse callModelWithRetry(ChatModel model, ChatRequest request,
+            String sessionId, int step) {
+        for (int attempt = 1; attempt <= MODEL_MAX_ATTEMPTS; attempt++) {
+            try {
+                return model.chat(request);
+            } catch (Exception e) {
+                boolean transientError = isTransientError(e);
+                LOG.warn("model call failed attempt={}/{} transient={} step={} sessionId={} error={}",
+                        attempt, MODEL_MAX_ATTEMPTS, transientError, step, sessionId, e.toString());
+                if (!transientError || attempt >= MODEL_MAX_ATTEMPTS) {
+                    publish("model_error", sessionId, Map.of(
+                            "step", step, "attempt", attempt,
+                            "transient", transientError, "error", e.toString()));
+                    return null;
+                }
+                long delayMs = retryDelayMs(attempt);
+                publish("model_retry", sessionId, Map.of(
+                        "step", step, "attempt", attempt,
+                        "error", e.toString(), "delayMs", delayMs));
+                sleep(delayMs);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Builds the tool specs sent to the model. When the tool count exceeds the stub threshold,
+     * tools beyond it are advertised as stubs (short description, empty schema) so the static
+     * prefix stays small; full schemas are injected lazily on first call (ch05).
+     */
+    private List<ToolSpec> buildSpecs(List<ToolDescriptor> descriptors, int stubThreshold,
+            Set<String> stubbedOut) {
+        List<ToolSpec> specs = new ArrayList<>();
+        int fullCount = stubThreshold <= 0 ? descriptors.size()
+                : Math.min(stubThreshold, descriptors.size());
+        for (int i = 0; i < descriptors.size(); i++) {
+            ToolDescriptor descriptor = descriptors.get(i);
+            if (i < fullCount) {
+                specs.add(ToolSpec.of(descriptor.name(), descriptor.description(),
+                        descriptor.parametersJson()));
+            } else {
+                stubbedOut.add(descriptor.name());
+                specs.add(ToolSpec.of(descriptor.name(), stubDescription(descriptor.description()),
+                        "{\"type\":\"object\",\"properties\":{}}"));
+            }
+        }
+        return specs;
+    }
+
+    private String stubDescription(String description) {
+        if (description == null || description.isBlank()) {
+            return "";
+        }
+        String firstLine = description.split("\\R")[0].trim();
+        return firstLine.length() > 60 ? firstLine.substring(0, 60) : firstLine;
+    }
+
+    /**
+     * Externalize an over-long tool result (ch04 partition_prune): the full text goes into
+     * the long-term memory store, the context keeps a truncated head plus a recall pointer.
+     * Naive truncation would lose the tail permanently; the pointer keeps it recallable.
+     */
+    private String externalizeLongResult(String sessionId, String toolName, String content) {
+        int maxChars = definition.getToolResultMaxChars();
+        if (maxChars <= 0 || content == null || content.length() <= maxChars || memoryStore == null) {
+            return content;
+        }
+        memoryStore.append(new MemoryRecord(UUID.randomUUID().toString(), sessionId,
+                "tool", "工具 " + toolName + " 的完整输出：\n" + content,
+                System.currentTimeMillis(), Map.of("tool", toolName, "externalized", "true")));
+        LOG.info("tool result externalized to memory store. tool={} sessionId={} originalChars={} kept={}",
+                toolName, sessionId, content.length(), maxChars);
+        return content.substring(0, maxChars)
+                + "\n\n<system-reminder>该工具结果共 " + content.length()
+                + " 字符，为控制上下文长度已截断，完整内容已存入长期记忆。"
+                + "调用 memory_search 工具（关键词如 \"" + toolName + "\"）可取回。</system-reminder>";
+    }
+
+    /** Fallback tier lookup: configured, present in the models map, and not the current model. */
+    private ChatModel resolveFallbackModel(ChatModel current) {
+        if (fallbackModel == null || fallbackModel.isBlank()) {
+            return null;
+        }
+        ChatModel candidate = models.get(fallbackModel);
+        return candidate == null || candidate == current ? null : candidate;
+    }
+
+    /** Degradation budget gate: allow it only when the global time budget has not run out. */
+    private boolean timeBudgetRemains(long runStartNanos, long totalTimeoutSeconds) {
+        if (totalTimeoutSeconds <= 0) {
+            return true;
+        }
+        return (System.nanoTime() - runStartNanos) / 1_000_000_000L < totalTimeoutSeconds;
+    }
+
+    /** Transient = worth retrying: network reset/timeout, 502/503, rate limit 429. */
+    private boolean isTransientError(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.net.SocketTimeoutException
+                    || t instanceof java.net.ConnectException) {
+                return true;
+            }
+            String msg = t.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase();
+                if (lower.contains("timed out") || lower.contains("timeout")
+                        || lower.contains("connection reset") || lower.contains("429")
+                        || lower.contains("502") || lower.contains("503")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Exponential backoff with jitter: raw = base * 2^(attempt-1) capped at max, shrunk by up to 30%. */
+    private long retryDelayMs(int attempt) {
+        long raw = Math.min(MODEL_RETRY_MAX_DELAY_MS, MODEL_RETRY_BASE_DELAY_MS * (1L << (attempt - 1)));
+        return (long) (raw * (1 - MODEL_RETRY_JITTER * java.util.concurrent.ThreadLocalRandom.current().nextDouble()));
+    }
+
+    private void sleep(long delayMs) {
+        try {
+            Thread.sleep(delayMs);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private ParsedArguments parseArguments(String json) {
         if (json == null || json.isBlank()) {
-            return Map.of();
+            return new ParsedArguments(Map.of(), null);
         }
         try {
-            return mapper.readValue(json, new TypeReference<Map<String, Object>>() {
-            });
+            return new ParsedArguments(mapper.readValue(json, new TypeReference<Map<String, Object>>() {
+            }), null);
         } catch (Exception e) {
-            LOG.warn("Failed to parse tool arguments: {}", json, e);
-            return Map.of();
+            String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            return new ParsedArguments(null, detail);
         }
     }
 

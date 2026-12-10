@@ -14,7 +14,7 @@ jam:
         temperature: 0.2
         max-tokens: 4096
         base-url: https://xxxx.com/api/v1
-        api-key: xxxxxxxxxxxxxxxxxxxxx
+        api-key: xxxxx
         tags:
           - fast
           - cheap
@@ -29,7 +29,7 @@ jam:
           temperature: 0.1
           max-tokens: 8192
           base-url: https://xxxxx.com/api/v1
-          api-key: xxxxxx
+          api-key: xxxxxxx
           tags:
             - reasoning
             - strong
@@ -50,7 +50,21 @@ jam:
         - memory_write
         - memory_search
         - memory_forget
+        - knowledge_search
+        - knowledge_ingest
+      # Session tool permission ceiling: read / write / irreversible. The demo explicitly grants full side effects.
+      tool-permission: irreversible
       max-steps: 8
+      # Stall detection: exit with no_progress after N identical tool-result steps (0 disables)
+      stall-limit: 2
+      # Global time budget per chat run in seconds (0 = no limit)
+      total-timeout-seconds: 0
+      # JSONL trajectory persistence file (empty = disabled)
+      trace-file: ./logs/trace.jsonl
+      # Max chars of one tool result in context; longer ones are externalized to memory with a recall pointer (0 disables)
+      tool-result-max-chars: 4000
+      # Tool stub lazy-loading: tools beyond this count are advertised as stubs, full schema injected on first call (0 disables)
+      tool-stub-threshold: 0
       # Sandbox security level: local (full access), workspace (restricted to workspace dir), cloud (no file/shell access)
       sandbox-level: local
       workspace-dir: ${user.dir}
@@ -82,6 +96,10 @@ jam:
     scope: default
     resident-budget: 600
     window: 20
+  knowledge:
+    enabled: false           # 开启后启动时导入 dir 下所有已支持格式的文档
+    dir: ""                  # 知识库文档目录
+    db-path: ""              # SQLite 存储路径，默认系统临时目录 jam-knowledge.sqlite
   ui:
     type: desktop
     host: 127.0.0.1

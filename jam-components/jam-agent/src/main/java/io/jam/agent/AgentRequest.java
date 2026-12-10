@@ -1,5 +1,6 @@
 package io.jam.agent;
 
+import io.jam.tool.ToolPermission;
 import io.jam.ui.InteractionHandler;
 
 import java.util.Collections;
@@ -19,9 +20,12 @@ import java.util.Set;
  *
  * <p>{@code interactionHandler} allows the runtime to interact with the user mid-conversation
  * (confirmations, choices, free-form input). May be {@code null} when no UI is available.
+ *
+ * <p>{@code toolPermission} is an optional per-request override of the session tool permission
+ * ceiling. When {@code null} the agent definition's default (read-only unless configured) applies.
  */
 public record AgentRequest(String input, Map<String, Object> attributes, Set<String> allowedTools,
-        String userId, InteractionHandler interactionHandler) {
+        String userId, InteractionHandler interactionHandler, ToolPermission toolPermission) {
 
     public AgentRequest {
         attributes = attributes == null
@@ -33,19 +37,29 @@ public record AgentRequest(String input, Map<String, Object> attributes, Set<Str
         userId = userId == null ? "" : userId.trim();
     }
 
+    /** Backwards-compatible request without a permission override. */
+    public AgentRequest(String input, Map<String, Object> attributes, Set<String> allowedTools,
+            String userId, InteractionHandler interactionHandler) {
+        this(input, attributes, allowedTools, userId, interactionHandler, null);
+    }
+
     public static AgentRequest of(String input) {
-        return new AgentRequest(input, Collections.emptyMap(), null, "", null);
+        return new AgentRequest(input, Collections.emptyMap(), null, "", null, null);
     }
 
     public AgentRequest withAllowedTools(Set<String> tools) {
-        return new AgentRequest(input, attributes, tools, userId, interactionHandler);
+        return new AgentRequest(input, attributes, tools, userId, interactionHandler, toolPermission);
     }
 
     public AgentRequest withUserId(String userId) {
-        return new AgentRequest(input, attributes, allowedTools, userId, interactionHandler);
+        return new AgentRequest(input, attributes, allowedTools, userId, interactionHandler, toolPermission);
     }
 
     public AgentRequest withInteractionHandler(InteractionHandler handler) {
-        return new AgentRequest(input, attributes, allowedTools, userId, handler);
+        return new AgentRequest(input, attributes, allowedTools, userId, handler, toolPermission);
+    }
+
+    public AgentRequest withToolPermission(ToolPermission permission) {
+        return new AgentRequest(input, attributes, allowedTools, userId, interactionHandler, permission);
     }
 }

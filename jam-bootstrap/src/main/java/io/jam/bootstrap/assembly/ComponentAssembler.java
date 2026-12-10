@@ -26,6 +26,7 @@ import io.jam.config.AgentDefinitionConfig;
 import io.jam.config.ConfigValidator;
 import io.jam.config.ExecutionConfig;
 import io.jam.config.JamConfig;
+import io.jam.config.McpServerConfig;
 import io.jam.config.MemoryConfig;
 import io.jam.config.ModelConfig;
 import io.jam.llm.ChatModel;
@@ -34,8 +35,9 @@ import io.jam.llm.ModelOptions;
 import io.jam.llm.ModelProfile;
 import io.jam.logic.LogicEngine;
 import io.jam.logic.context.ContextManager;
+import io.jam.logic.execution.AnswerSelector;
 import io.jam.logic.execution.DefaultExecutionPolicy;
-import io.jam.logic.execution.VoteAnswerSelector;
+import io.jam.logic.execution.ExecutionPolicy;
 import io.jam.logic.intent.IntentClassifier;
 import io.jam.logic.loop.LoopController;
 import io.jam.logic.rule.TaskRuleEngine;
@@ -53,10 +55,13 @@ import io.jam.orchestrator.route.AgentRouter;
 import io.jam.tool.DefaultToolInvoker;
 import io.jam.tool.ToolDescriptor;
 import io.jam.tool.ToolInvoker;
+import io.jam.tool.ToolPermission;
+import io.jam.tool.ToolProvider;
 import io.jam.tool.builtin.BuiltinToolProvider;
 import io.jam.tool.builtin.MemoryToolProvider;
 import io.jam.tool.mcp.McpToolProvider;
 import io.jam.tool.skill.SkillToolProvider;
+import io.jam.tool.skill.md.MarkdownSkillProvider;
 import io.jam.ui.UiOptions;
 import io.jam.ui.UiProvider;
 import io.jam.ui.UiFeature;
@@ -125,20 +130,41 @@ public class ComponentAssembler {
         inventory.register(ComponentInfo.active("memory.context", "Context Assembler", "memory",
                 ContextAssembler.class.getSimpleName(), contextAssembler, true, "system-prompt", "memory-window"));
 
+        // --- Component map: built once, passed to every SPI-discovered component via configure() ---
+        Map<String, Object> components = new java.util.LinkedHashMap<>();
+        components.put("memoryStore", memoryStore);
+        components.put("contextAssembler", contextAssembler);
+        components.put("config", config);
+
+        // --- Tool providers: SPI-discovered + config-driven ---
         ToolRegistry toolRegistry = new ToolRegistry();
-        toolRegistry.addProvider(new BuiltinToolProvider());
-        toolRegistry.addProvider(new MemoryToolProvider(memoryStore));
-        toolRegistry.addProvider(new SkillToolProvider());
-        toolRegistry.addProvider(new McpToolProvider());
+        ExtensionLoader<ToolProvider> toolProviderLoader =
+                ExtensionLoader.getExtensionLoader(ToolProvider.class);
+        for (String name : toolProviderLoader.getSupportedExtensions()) {
+            ToolProvider provider = toolProviderLoader.getExtension(name);
+            provider.configure(components);
+            toolRegistry.addProvider(provider);
+        }
+        // Config-driven providers not in the SPI registry.
+        MarkdownSkillProvider markdownSkills = markdownSkillsProvider(config);
+        if (markdownSkills != null) {
+            toolRegistry.addProvider(markdownSkills);
+        }
+        for (ToolProvider mcpProvider : mcpProviders(config)) {
+            toolRegistry.addProvider(mcpProvider);
+        }
+        KnowledgeComponents knowledge = assembleKnowledge(config, toolRegistry, inventory);
         inventory.register(ComponentInfo.active("tool.registry", "Tool Registry", "tool",
                 ToolRegistry.class.getSimpleName(), toolRegistry, false, "builtin", "skill", "mcp"));
 
-        DefaultToolInvoker toolInvoker = (DefaultToolInvoker)
+        // --- Tool invoker: loaded via SPI, configured through the interface (no cast) ---
+        ToolInvoker toolInvoker =
                 ExtensionLoader.getExtensionLoader(ToolInvoker.class).getExtension("default");
-        toolInvoker.setToolProviders(List.of(toolRegistry));
+        toolInvoker.setToolProviders(toolRegistry.providers());
         toolInvoker.setAllowedTools(agentConfig.tools);
         inventory.register(ComponentInfo.active("tool.invoker", "Tool Invoker", "tool",
                 ToolInvoker.class.getSimpleName(), toolInvoker, true, "describe", "invoke"));
+        components.put("toolInvoker", toolInvoker);
 
         Planner planner = select(Planner.class, null);
         inventory.register(ComponentInfo.active("orchestrator.planner", "Planner", "orchestrator",
@@ -160,60 +186,107 @@ public class ComponentAssembler {
                 "mode=" + (autoRouting ? "auto" : "fixed")));
 
         AgentDefinition definition = toDefinition(agentConfig, options);
-        DefaultAgentRuntime runtime = (DefaultAgentRuntime)
-                ExtensionLoader.getExtensionLoader(AgentRuntime.class).getExtension("default");
-        runtime.setDefinition(definition);
-        runtime.setEventBus(eventBus);
-        runtime.setMemoryStore(memoryStore);
-        runtime.setContextAssembler(contextAssembler);
-        runtime.setToolInvoker(toolInvoker);
-        runtime.setPlanner(planner);
-        runtime.setActionExecutor(actionExecutor);
-        runtime.setReflector(reflector);
-        runtime.setRouter(router);
-        runtime.setModels(bundle.models());
-        runtime.setModelProfiles(bundle.profiles());
-        runtime.setLongContextThreshold(agentConfig.routing == null
-                ? 4000 : agentConfig.routing.longContextThreshold);
-        runtime.setFallbackModel(agentConfig.routing == null ? "" : agentConfig.routing.fallback);
-        runtime.setVerifier(verifier);
-        runtime.setAnswerSelector(new VoteAnswerSelector());
+        if (markdownSkills != null) {
+            definition.setSystemPrompt(definition.getSystemPrompt()
+                    + "\n\n" + markdownSkills.announceBlock());
+        }
         ExecutionConfig execution = config.logic.execution == null
                 ? new ExecutionConfig() : config.logic.execution;
-        runtime.setExecutionPolicy(new DefaultExecutionPolicy(execution.mode, execution.maxActions,
-                execution.maxRevisions, execution.candidatesEasy, execution.candidatesMedium,
-                execution.candidatesHard, execution.maxCandidates));
         MemoryConfig memory = config.memory == null ? new MemoryConfig() : config.memory;
-        runtime.setMemoryScope(memory.scope);
-        runtime.setResidentBudget(memory.residentBudget);
+        // AnswerSelector + ExecutionPolicy: loaded via SPI so custom implementations are
+        // pluggable without touching the assembler.
+        AnswerSelector answerSelector = select(AnswerSelector.class, null);
+        ExecutionPolicy executionPolicy = select(ExecutionPolicy.class, null);
+        if (executionPolicy instanceof DefaultExecutionPolicy dep) {
+            java.util.Map<String, Object> execConfig = new java.util.LinkedHashMap<>();
+            execConfig.put("mode", execution.mode);
+            execConfig.put("maxActions", execution.maxActions);
+            execConfig.put("maxRevisions", execution.maxRevisions);
+            execConfig.put("candidatesEasy", execution.candidatesEasy);
+            execConfig.put("candidatesMedium", execution.candidatesMedium);
+            execConfig.put("candidatesHard", execution.candidatesHard);
+            execConfig.put("maxCandidates", execution.maxCandidates);
+            dep.configure(java.util.Map.of("executionConfig", execConfig));
+        }
+        inventory.register(ComponentInfo.active("logic.answerSelector", "Answer Selector", "logic",
+                AnswerSelector.class.getSimpleName(), answerSelector, false, "vote"));
+        inventory.register(ComponentInfo.active("logic.executionPolicy", "Execution Policy", "logic",
+                ExecutionPolicy.class.getSimpleName(), executionPolicy, false, "tier", "budget"));
+        // Populate the component map for the runtime's configure() call.
+        components.put("definition", definition);
+        components.put("eventBus", eventBus);
+        components.put("planner", planner);
+        components.put("actionExecutor", actionExecutor);
+        components.put("reflector", reflector);
+        components.put("router", router);
+        components.put("models", bundle.models());
+        components.put("modelProfiles", bundle.profiles());
+        components.put("verifier", verifier);
+        components.put("answerSelector", answerSelector);
+        components.put("executionPolicy", executionPolicy);
+        components.put("longContextThreshold", agentConfig.routing == null
+                ? 4000 : agentConfig.routing.longContextThreshold);
+        components.put("fallbackModel", agentConfig.routing == null ? "" : agentConfig.routing.fallback);
+        components.put("memoryScope", memory.scope);
+        components.put("residentBudget", memory.residentBudget);
+
+        // --- Agent runtime: loaded via SPI, configured through the interface (no cast) ---
+        AgentRuntime runtime =
+                ExtensionLoader.getExtensionLoader(AgentRuntime.class).getExtension("default");
+        runtime.configure(components);
+        if (agentConfig.traceFile != null && !agentConfig.traceFile.isBlank()) {
+            try {
+                io.jam.agent.trace.JsonlTraceExporter traceExporter = new io.jam.agent.trace.JsonlTraceExporter(
+                        eventBus, java.nio.file.Path.of(agentConfig.traceFile));
+                inventory.register(ComponentInfo.active("agent.trace", "JSONL Trace Exporter", "agent",
+                        io.jam.agent.trace.JsonlTraceExporter.class.getSimpleName(), traceExporter, true, "close"));
+            } catch (java.io.IOException e) {
+                LOG.error("failed to start jsonl trace exporter, trace disabled. file={} error={}",
+                        agentConfig.traceFile, e.toString());
+            }
+        }
         inventory.register(ComponentInfo.active("agent.runtime", "Agent Runtime", "agent",
                 AgentRuntime.class.getSimpleName(), runtime, true, "chat", "tools", "sessions"));
 
         Map<String, AgentSession> sessions = new ConcurrentHashMap<>();
-        DefaultAgentControl control = new DefaultAgentControl(runtime, memoryStore, toolInvoker,
+        DefaultAgentControl control = new DefaultAgentControl(
+                (DefaultAgentRuntime) runtime, memoryStore, toolInvoker,
                 chatModel, eventBus, sessions);
         inventory.register(ComponentInfo.active("agent.control", "Agent Control", "agent",
                 DefaultAgentControl.class.getSimpleName(), control, true, "sub-agent", "memory",
                 "tools", "events"));
 
-        LogicEngine logicEngine = assembleLogic(config, runtime, inventory);
+        LogicEngine logicEngine = assembleLogic(config, inventory);
+        if (logicEngine != null) {
+            components.put("logicEngine", logicEngine);
+            runtime.configure(components);
+        }
 
         WhitelistPolicy policy = new WhitelistPolicy(config.capability.mode, config.capability.whitelist);
-        CapabilityLoader capabilityLoader = new CapabilityLoader(policy, auditSink, eventBus, control,
-                activeClassLoader);
-        inventory.register(ComponentInfo.active("capability.loader", "Capability Loader", "capability",
-                CapabilityLoader.class.getSimpleName(), capabilityLoader, false, "manifest", "whitelist",
-                "hooks"));
-        capabilityLoader.loadAll();
+        boolean capabilityEnabled = config.capability == null || config.capability.enabled;
+        CapabilityLoader capabilityLoader = null;
+        CapabilityHost capabilityHost = null;
+        if (capabilityEnabled) {
+            capabilityLoader = new CapabilityLoader(policy, auditSink, eventBus, control,
+                    activeClassLoader);
+            inventory.register(ComponentInfo.active("capability.loader", "Capability Loader", "capability",
+                    CapabilityLoader.class.getSimpleName(), capabilityLoader, false, "manifest", "whitelist",
+                    "hooks"));
+            capabilityLoader.loadAll();
 
-        CapabilityHost capabilityHost = new CapabilityHost(capabilityLoader.getRegistry());
-        capabilityHost.refresh();
-        toolRegistry.addProvider(capabilityHost);
-        // Rebuild the invoker index so capability actions become visible.
-        toolInvoker.setToolProviders(List.of(toolRegistry));
-        inventory.register(ComponentInfo.active("capability.host", "Capability Host", "capability",
-                CapabilityHost.class.getSimpleName(), capabilityHost, false, "private-actions",
-                "permission-guard"));
+            capabilityHost = new CapabilityHost(capabilityLoader.getRegistry());
+            capabilityHost.refresh();
+            toolRegistry.addProvider(capabilityHost);
+            // Rebuild the invoker index so capability actions become visible.
+            toolInvoker.setToolProviders(toolRegistry.providers());
+            inventory.register(ComponentInfo.active("capability.host", "Capability Host", "capability",
+                    CapabilityHost.class.getSimpleName(), capabilityHost, false, "private-actions",
+                    "permission-guard"));
+        } else {
+            inventory.register(new ComponentInfo("capability.loader", "Capability Loader", "capability",
+                    CapabilityLoader.class.getSimpleName(), "", false, "disabled", List.of()));
+            LOG.info("Capability loader disabled (jam.capability.enabled=false)");
+        }
 
         inventory.verifyRequired();
         LOG.info("Core components verified: {}", inventory.components().size());
@@ -237,6 +310,9 @@ public class ComponentAssembler {
         JamApplication application = new JamApplication(config, runtime, chatModel, memoryStore,
                 toolInvoker, toolRegistry, eventBus, capabilityLoader, capabilityHost, control,
                 lifecycle, sessions, inventory, auditSink, featureCatalog);
+        if (knowledge != null) {
+            application.setKnowledgeBase(knowledge.store(), knowledge.parsers());
+        }
         if (logicEngine != null) {
             LOG.info("Logic engine '{}' enabled with threshold {}", logicEngine.name(), logicEngine.threshold());
         }
@@ -244,8 +320,7 @@ public class ComponentAssembler {
         return application;
     }
 
-    private LogicEngine assembleLogic(JamConfig config, DefaultAgentRuntime runtime,
-                                      ComponentInventory inventory) {
+    private LogicEngine assembleLogic(JamConfig config, ComponentInventory inventory) {
         if (!config.logic.enabled) {
             inventory.register(new ComponentInfo("logic.engine", "Logic Engine", "logic",
                     LogicEngine.class.getSimpleName(), "", false, "disabled",
@@ -274,7 +349,7 @@ public class ComponentAssembler {
             defaultEngine.setLoopController(loopController);
             defaultEngine.setAnswerScorer(answerScorer);
         }
-        runtime.setLogicEngine(engine);
+        // The runtime picks up the logic engine via configure() in the caller; no direct cast.
 
         inventory.register(ComponentInfo.active("logic.engine", "Logic Engine", "logic",
                 LogicEngine.class.getSimpleName(), engine, true, "classify", "rules", "context",
@@ -398,20 +473,111 @@ public class ComponentAssembler {
             Map<String, ChatModel> models, Map<String, ModelProfile> profiles) {
     }
 
+    /** Knowledge base component pair, null when disabled. */
+    private record KnowledgeComponents(io.jam.knowledge.KnowledgeStore store,
+            io.jam.knowledge.parser.ParserRegistry parsers) {
+    }
+
+    /**
+     * Assembles the knowledge base when jam.knowledge is enabled: opens the SQLite store,
+     * imports supported documents from the configured directory, registers knowledge tools.
+     */
+    private KnowledgeComponents assembleKnowledge(JamConfig config, ToolRegistry toolRegistry,
+            ComponentInventory inventory) {
+        if (config.knowledge == null || !config.knowledge.enabled
+                || config.knowledge.dir == null || config.knowledge.dir.isBlank()) {
+            return null;
+        }
+        try {
+            String dbPath = config.knowledge.dbPath == null || config.knowledge.dbPath.isBlank()
+                    ? java.nio.file.Path.of(System.getProperty("java.io.tmpdir"),
+                            "jam-knowledge.sqlite").toString()
+                    : config.knowledge.dbPath;
+            io.jam.knowledge.SqliteKnowledgeStore store = new io.jam.knowledge.SqliteKnowledgeStore(dbPath);
+            io.jam.knowledge.parser.ParserRegistry parsers = new io.jam.knowledge.parser.ParserRegistry();
+            java.nio.file.Path dir = java.nio.file.Path.of(config.knowledge.dir);
+            int docs = 0;
+            if (java.nio.file.Files.isDirectory(dir)) {
+                try (var stream = java.nio.file.Files.list(dir)) {
+                    for (java.nio.file.Path file : stream
+                            .filter(p -> parsers.supports(p)).toList()) {
+                        String title = file.getFileName().toString()
+                                .replaceAll("\\.[^.]+$", "");
+                        store.ingest(title, file.toAbsolutePath().toString(),
+                                parsers.parse(file));
+                        docs++;
+                    }
+                }
+            } else {
+                LOG.warn("knowledge dir does not exist: {}", dir);
+            }
+            toolRegistry.addProvider(new io.jam.knowledge.KnowledgeToolProvider(store, parsers));
+            int chunkCount = store.chunkCount();
+            inventory.register(ComponentInfo.active("knowledge.store", "Knowledge Store",
+                    "knowledge", io.jam.knowledge.SqliteKnowledgeStore.class.getSimpleName(), store,
+                    false, "docs=" + docs, "chunks=" + chunkCount));
+            LOG.info("knowledge base assembled: {} docs, {} chunks from {}", docs, chunkCount, dir);
+            return new KnowledgeComponents(store, parsers);
+        } catch (Exception e) {
+            LOG.error("failed to assemble knowledge base, knowledge_search disabled. error={}",
+                    e.toString());
+            return null;
+        }
+    }
+
     private AgentDefinition toDefinition(AgentDefinitionConfig source, ModelOptions options) {
         AgentDefinition def = new AgentDefinition()
                 .setName(source.name)
                 .setSystemPrompt(source.systemPrompt)
                 .setModel(options)
                 .setTools(source.tools)
+                .setToolPermission(ToolPermission.parse(source.toolPermission))
                 .setCapabilities(source.capabilities)
                 .setMaxSteps(source.maxSteps)
+                .setStallLimit(source.stallLimit)
+                .setTotalTimeoutSeconds(source.totalTimeoutSeconds)
+                .setToolResultMaxChars(source.toolResultMaxChars)
+                .setToolStubThreshold(source.toolStubThreshold)
                 .setHeadlessApprovalPolicy(source.headlessApprovalPolicy)
                 .setSandboxLevel(SandboxLevel.parse(source.sandboxLevel));
         if (source.workspaceDir != null && !source.workspaceDir.isBlank()) {
             def.setWorkspaceDir(source.workspaceDir);
         }
         return def;
+    }
+
+    /** Directory skills from {@code jam.skills.root}; absent when unconfigured or empty. */
+    private MarkdownSkillProvider markdownSkillsProvider(JamConfig config) {
+        if (config.skills == null || config.skills.root == null || config.skills.root.isBlank()) {
+            return null;
+        }
+        io.jam.tool.skill.md.SkillMdParser.Mode mode = "strict".equalsIgnoreCase(config.skills.mode)
+                ? io.jam.tool.skill.md.SkillMdParser.Mode.STRICT
+                : io.jam.tool.skill.md.SkillMdParser.Mode.LENIENT;
+        MarkdownSkillProvider provider = new MarkdownSkillProvider(
+                java.nio.file.Path.of(config.skills.root.trim()), mode);
+        return provider.skills().isEmpty() ? null : provider;
+    }
+
+    /** Resolves the configured MCP servers; falls back to the legacy single-endpoint properties. */
+    private List<ToolProvider> mcpProviders(JamConfig config) {
+        List<ToolProvider> providers = new ArrayList<>();
+        if (config.mcp != null && config.mcp.servers != null) {
+            for (McpServerConfig server : config.mcp.servers) {
+                if (server == null || server.endpoint == null || server.endpoint.isBlank()) {
+                    continue;
+                }
+                providers.add(new McpToolProvider(server.id, server.endpoint, server.apiKey,
+                        server.protocolVersion));
+            }
+        }
+        if (providers.isEmpty()) {
+            McpToolProvider legacy = new McpToolProvider();
+            if (!legacy.endpoint().isEmpty()) {
+                providers.add(legacy);
+            }
+        }
+        return providers;
     }
 
     private <T> T select(Class<T> type, String name) {

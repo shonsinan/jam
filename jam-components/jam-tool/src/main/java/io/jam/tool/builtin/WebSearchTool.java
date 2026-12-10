@@ -50,7 +50,7 @@ public class WebSearchTool implements Tool {
             "https://cn.bing.com/search?q={query}&count=10&setlang=zh-CN";
 
     private static final String PARAMETERS = """
-            {"type":"object","properties":{"query":{"type":"string","description":"search keywords"},"maxResults":{"type":"integer","description":"maximum number of results, default 5"}},"required":["query"]}
+            {"type":"object","properties":{"query":{"type":"string","description":"search keywords"},"maxResults":{"type":"integer","description":"maximum number of results, default 5","default":5}},"required":["query"]}
             """;
 
     /** Matches each Bing result block: <li class="b_algo"> ... </li> */

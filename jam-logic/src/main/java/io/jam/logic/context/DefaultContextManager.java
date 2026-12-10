@@ -33,7 +33,11 @@ public class DefaultContextManager implements ContextManager {
         int from = Math.max(0, memories.size() - budget);
         boolean trimmed = from > 0;
         if (trimmed) {
-            messages.add(Message.system("Older memories omitted: " + from));
+            // Prune pointer (ch04): tell the model what left the context AND how to recall it —
+            // a bare "omitted: N" leaves the information unrecoverable to the model.
+            messages.add(Message.system("<system-reminder>较早的 " + from
+                    + " 条记忆已移出上下文以控制长度，完整内容仍在长期记忆存储中。"
+                    + "若需要上下文之外的信息，调用 memory_search 工具传入关键词即可取回。</system-reminder>"));
         }
         for (int i = from; i < memories.size(); i++) {
             messages.add(toMessage(memories.get(i)));

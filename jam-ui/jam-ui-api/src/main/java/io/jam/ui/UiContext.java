@@ -53,4 +53,23 @@ public interface UiContext {
     Object invokeAction(String capabilityId, String action, Map<String, Object> arguments);
 
     List<UiAudit> recentAudit(int limit);
+
+    /**
+     * Imports a document file into the knowledge base (parse → chunk → index).
+     * Returns a human-readable result; unsupported/disabled knowledge base returns an
+     * explanatory message instead of throwing.
+     */
+    default String importKnowledgeDocument(String path) {
+        return "knowledge base not available";
+    }
+
+    /** Extensions supported by the knowledge parsers; empty when the knowledge base is off. */
+    default List<String> knowledgeSupportedExtensions() {
+        return List.of();
+    }
+
+    /** Number of knowledge chunks; -1 when the knowledge base is off. */
+    default int knowledgeChunkCount() {
+        return -1;
+    }
 }

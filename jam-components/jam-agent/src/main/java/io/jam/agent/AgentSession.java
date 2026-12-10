@@ -1,6 +1,7 @@
 package io.jam.agent;
 
 import io.jam.llm.Message;
+import io.jam.tool.ToolPermission;
 
 import java.util.List;
 import java.util.Map;
@@ -17,6 +18,7 @@ public class AgentSession {
     private final long createdAt;
     private final Map<String, Object> state = new ConcurrentHashMap<>();
     private final List<Message> history = new CopyOnWriteArrayList<>();
+    private volatile ToolPermission toolPermission = ToolPermission.READ;
 
     public AgentSession() {
         this(UUID.randomUUID().toString());
@@ -41,5 +43,13 @@ public class AgentSession {
 
     public List<Message> getHistory() {
         return history;
+    }
+
+    public ToolPermission getToolPermission() {
+        return toolPermission;
+    }
+
+    public void setToolPermission(ToolPermission permission) {
+        this.toolPermission = permission == null ? ToolPermission.READ : permission;
     }
 }

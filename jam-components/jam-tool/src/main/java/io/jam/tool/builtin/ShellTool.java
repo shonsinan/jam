@@ -4,6 +4,7 @@ import io.jam.tool.Tool;
 import io.jam.tool.ToolCall;
 import io.jam.tool.ToolContext;
 import io.jam.tool.ToolDescriptor;
+import io.jam.tool.ToolPermission;
 import io.jam.tool.ToolResult;
 import io.jam.tool.ToolUi;
 
@@ -39,7 +40,7 @@ public class ShellTool implements Tool {
     private static final Logger LOG = LoggerFactory.getLogger(ShellTool.class);
 
     private static final String PARAMETERS = """
-            {"type":"object","properties":{"command":{"type":"string","description":"shell command to run"},"cwd":{"type":"string","description":"working directory, default current directory"},"timeoutSeconds":{"type":"integer","description":"timeout in seconds, default 30"}},"required":["command"]}
+            {"type":"object","properties":{"command":{"type":"string","description":"shell command to run"},"cwd":{"type":"string","description":"working directory, default current directory","default":""},"timeoutSeconds":{"type":"integer","description":"timeout in seconds, default 30","default":30},"idempotencyKey":{"type":"string","description":"optional deduplication key for retries"}},"required":["command"]}
             """;
 
     private final int defaultTimeoutSeconds;
@@ -71,7 +72,7 @@ public class ShellTool implements Tool {
                 "Run a local shell command and return exit code, stdout and stderr. "
                         + "Use it for filesystem inspection, builds, tests and scripts. "
                         + "Always explain the command before running a destructive one.",
-                PARAMETERS);
+                PARAMETERS, ToolPermission.IRREVERSIBLE, true);
     }
 
     @Override

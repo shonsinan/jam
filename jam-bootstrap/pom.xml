@@ -74,6 +74,12 @@
         </dependency>
         <dependency>
             <groupId>io.jam</groupId>
+            <artifactId>jam-knowledge</artifactId>
+            <version>${project.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>io.jam</groupId>
             <artifactId>jam-agent</artifactId>
             <version>${project.version}</version>
         </dependency>
@@ -86,6 +92,7 @@
             <groupId>io.jam</groupId>
             <artifactId>jam-capability-loader</artifactId>
             <version>${project.version}</version>
+            <optional>true</optional>
         </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>

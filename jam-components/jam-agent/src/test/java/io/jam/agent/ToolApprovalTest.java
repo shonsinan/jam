@@ -23,6 +23,7 @@ import io.jam.tool.DefaultToolInvoker;
 import io.jam.tool.Tool;
 import io.jam.tool.ToolContext;
 import io.jam.tool.ToolDescriptor;
+import io.jam.tool.ToolPermission;
 import io.jam.tool.ToolProvider;
 import io.jam.tool.ToolResult;
 import io.jam.tool.ToolUi;
@@ -273,6 +274,89 @@ class ToolApprovalTest {
                 "workspace sandbox should allow intra-workspace paths, got: " + response.content());
     }
 
+    // ── stall detection tests ───────────────────────────────────────────────
+
+    @Test
+    void stallDetectionExitsWithNoProgress() {
+        // Arrange: model keeps issuing the exact same tool call; tool returns identical results
+        var model = new ScriptedModel(List.of(
+                ChatResponse.toolCalls(List.of(new ToolCall("call-1", "shell",
+                        "{\"command\":\"echo hi\"}"))),
+                ChatResponse.toolCalls(List.of(new ToolCall("call-2", "shell",
+                        "{\"command\":\"echo hi\"}"))),
+                ChatResponse.toolCalls(List.of(new ToolCall("call-3", "shell",
+                        "{\"command\":\"echo hi\"}"))),
+                ChatResponse.text("done")
+        ));
+        var runtime = buildRuntime(model, new EchoShellTool(), null);
+        runtime.getDefinition().setHeadlessApprovalPolicy("allow");
+
+        // Act
+        AgentResponse response = runtime.chat(new AgentSession("s1"),
+                AgentRequest.of("重复执行相同命令"));
+
+        // Assert: stall detected after 2 identical steps (stallLimit default = 2),
+        // loop exits early with no_progress instead of burning max_steps (5)
+        assertEquals("no_progress", response.finishReason(),
+                "expected no_progress exit, got: " + response.finishReason());
+        assertEquals(2, response.steps(),
+                "should exit at step 2 when stall detected, got: " + response.steps());
+    }
+
+    @Test
+    void differentToolResultsDoNotTriggerStall() {
+        // Arrange: two tool calls with different arguments -> different results, then text
+        var model = new ScriptedModel(List.of(
+                ChatResponse.toolCalls(List.of(new ToolCall("call-1", "shell",
+                        "{\"command\":\"echo one\"}"))),
+                ChatResponse.toolCalls(List.of(new ToolCall("call-2", "shell",
+                        "{\"command\":\"echo two\"}"))),
+                ChatResponse.text("完成")
+        ));
+        var runtime = buildRuntime(model, new EchoShellTool(), null);
+        runtime.getDefinition().setHeadlessApprovalPolicy("allow");
+
+        // Act
+        AgentResponse response = runtime.chat(new AgentSession("s1"),
+                AgentRequest.of("执行两条不同命令"));
+
+        // Assert: no stall — different results each step, finishes normally with text answer
+        assertEquals("stop", response.finishReason(),
+                "expected normal stop, got: " + response.finishReason());
+        assertTrue(response.content().contains("完成"),
+                "expected final text answer, got: " + response.content());
+    }
+
+    @Test
+    void sessionQuotaDefaultsToReadAndKeepsExplicitGrant() {
+        var model = new ScriptedModel(List.of(
+                ChatResponse.toolCalls(List.of(new ToolCall("call-1", "archive", "{}"))),
+                ChatResponse.text("blocked"),
+                ChatResponse.toolCalls(List.of(new ToolCall("call-2", "archive", "{}"))),
+                ChatResponse.text("granted"),
+                ChatResponse.toolCalls(List.of(new ToolCall("call-3", "archive", "{}"))),
+                ChatResponse.text("still granted")
+        ));
+        WriteEchoTool tool = new WriteEchoTool();
+        DefaultAgentRuntime runtime = buildRuntime(model, tool, null);
+        AgentSession session = new AgentSession("permission-session");
+
+        AgentResponse denied = runtime.chat(session, AgentRequest.of("archive"));
+        assertEquals(ToolPermission.READ, runtime.getDefinition().getToolPermission());
+        assertEquals(0, tool.calls.get(), "default read permission ceiling must block a write tool");
+
+        AgentResponse upgraded = runtime.chat(session,
+                AgentRequest.of("archive").withToolPermission(ToolPermission.WRITE));
+        assertEquals(1, tool.calls.get(), "explicit write permission ceiling should allow execution");
+
+        AgentResponse retained = runtime.chat(session, AgentRequest.of("archive again"));
+        assertEquals(2, tool.calls.get(), "grant belongs to the session and survives the next turn");
+
+        assertTrue(denied.content().contains("blocked"));
+        assertTrue(upgraded.content().contains("granted"));
+        assertTrue(retained.content().contains("still granted"));
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────
 
     /**
@@ -320,10 +404,10 @@ class ToolApprovalTest {
                 }
                 ctxAttrs.putAll(context.sandboxAttrs());
                 ToolResult result = context.toolInvoker().invoke(toolName, args,
-                        new ToolContext(context.sessionId(), ctxAttrs));
+                        new ToolContext(context.sessionId(), ctxAttrs, context.toolPermission()));
                 return result.success()
                         ? ActionResult.ok(result.content())
-                        : ActionResult.error(result.error());
+                        : ActionResult.error(result.recoveryText());
             }
         });
         runtime.setReflector(new DefaultReflector());
@@ -333,6 +417,24 @@ class ToolApprovalTest {
         runtime.setRouter(new DefaultAgentRouter());
 
         return runtime;
+    }
+
+    /** A write tool used to verify session permission propagation through the runtime. */
+    private static class WriteEchoTool implements Tool {
+        private final AtomicInteger calls = new AtomicInteger();
+
+        @Override
+        public ToolDescriptor descriptor() {
+            return ToolDescriptor.of("archive", "Archive a record",
+                    "{\"type\":\"object\",\"additionalProperties\":false}",
+                    ToolPermission.WRITE, true);
+        }
+
+        @Override
+        public ToolResult call(io.jam.tool.ToolCall call, ToolContext context) {
+            calls.incrementAndGet();
+            return ToolResult.ok("archived");
+        }
     }
 
     /** A shell tool that reads sandbox attributes and enforces path constraints. */

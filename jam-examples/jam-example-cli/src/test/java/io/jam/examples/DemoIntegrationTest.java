@@ -23,7 +23,7 @@ class DemoIntegrationTest {
 
     @Test
     void runsToolLoopAndAuditsCapabilityCalls() {
-        JamConfig config = ConfigLoader.loadFromClasspath("application.yaml");
+        JamConfig config = testConfig();
         config.capability.mode = "PERMISSIVE";
         config.capability.whitelist = List.of("workspace");
         config.capability.audit.sink = "memory";
@@ -61,7 +61,7 @@ class DemoIntegrationTest {
 
     @Test
     void featureActivationGatesBoundTools() {
-        JamConfig config = ConfigLoader.loadFromClasspath("application.yaml");
+        JamConfig config = testConfig();
         UiFeatureConfig calculator = new UiFeatureConfig();
         calculator.id = "calculator";
         calculator.label = "计算器";
@@ -81,7 +81,7 @@ class DemoIntegrationTest {
 
     @Test
     void strictModeRejectsCapabilitiesWithoutWhitelist() {
-        JamConfig config = ConfigLoader.loadFromClasspath("application.yaml");
+        JamConfig config = testConfig();
         config.capability.mode = "STRICT";
         config.capability.whitelist = List.of();
 
@@ -92,7 +92,7 @@ class DemoIntegrationTest {
 
     @Test
     void startsHtmlUiAutomaticallyWhenConfigured() {
-        JamConfig config = ConfigLoader.loadFromClasspath("application.yaml");
+        JamConfig config = testConfig();
         config.ui.type = "html";
         config.ui.port = 0;
 
@@ -102,5 +102,19 @@ class DemoIntegrationTest {
             assertTrue(application.components().stream()
                     .anyMatch(component -> "ui.html".equals(component.id())));
         }
+    }
+
+    /** Deterministic offline config; production application.yaml keeps its real model settings. */
+    private static JamConfig testConfig() {
+        JamConfig config = ConfigLoader.loadFromClasspath("application.yaml");
+        var agent = config.agent.defaultAgent;
+        agent.model.provider = "mock";
+        agent.model.name = "mock-echo";
+        agent.model.baseUrl = "";
+        agent.model.apiKey = "";
+        agent.models.clear();
+        agent.routing.mode = "fixed";
+        config.ui.type = "none";
+        return config;
     }
 }

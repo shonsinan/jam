@@ -8,6 +8,7 @@ import java.util.List;
  */
 public class CapabilityConfig {
 
+    public boolean enabled = true;
     public String mode = "PERMISSIVE";
     public List<String> whitelist = new ArrayList<>();
     public AuditConfig audit = new AuditConfig();

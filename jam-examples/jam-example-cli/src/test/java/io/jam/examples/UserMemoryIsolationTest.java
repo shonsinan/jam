@@ -33,7 +33,7 @@ class UserMemoryIsolationTest {
 
     @Test
     void aliceAndBobHaveIsolatedMemory() {
-        JamConfig config = ConfigLoader.loadFromClasspath("application.yaml");
+        JamConfig config = testConfig();
 
         try (JamApplication application = JamBootstrap.start(config)) {
             // Alice writes a fact: "记住我喜欢深色主题"
@@ -70,7 +70,7 @@ class UserMemoryIsolationTest {
 
     @Test
     void blankUserIdSharesMemoryAcrossSessions() {
-        JamConfig config = ConfigLoader.loadFromClasspath("application.yaml");
+        JamConfig config = testConfig();
 
         try (JamApplication application = JamBootstrap.start(config)) {
             // Write with no userId (shared scope "default")
@@ -89,7 +89,7 @@ class UserMemoryIsolationTest {
 
     @Test
     void residentBlockIsUserScoped() {
-        JamConfig config = ConfigLoader.loadFromClasspath("application.yaml");
+        JamConfig config = testConfig();
 
         try (JamApplication application = JamBootstrap.start(config)) {
             // Alice writes an always-needed fact
@@ -104,5 +104,19 @@ class UserMemoryIsolationTest {
                     "alice's memory search must not contain bob's data, got: "
                             + aliceCheck.content());
         }
+    }
+
+    /** Deterministic offline config; production application.yaml keeps its real model settings. */
+    private static JamConfig testConfig() {
+        JamConfig config = ConfigLoader.loadFromClasspath("application.yaml");
+        var agent = config.agent.defaultAgent;
+        agent.model.provider = "mock";
+        agent.model.name = "mock-echo";
+        agent.model.baseUrl = "";
+        agent.model.apiKey = "";
+        agent.models.clear();
+        agent.routing.mode = "fixed";
+        config.ui.type = "none";
+        return config;
     }
 }

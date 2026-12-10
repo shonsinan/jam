@@ -28,6 +28,9 @@
 - [逻辑组件（Agent 灵魂）](#逻辑组件agent-灵魂)
 - [分层记忆](#分层记忆)
 - [执行预算与验证](#执行预算与验证)
+- [循环韧性（重试、降级与停滞检测）](#循环韧性重试降级与停滞检测)
+- [上下文成本控制](#上下文成本控制)
+- [用量账本与轨迹落盘](#用量账本与轨迹落盘)
 - [工具与私有能力](#工具与私有能力)
 - [UI 组件](#ui-组件)
 - [扩展开发](#扩展开发)
@@ -56,13 +59,19 @@ Jam 是一个用 Java 17 编写的 Agent 开发框架。它把 Agent 拆分为�
 - **逻辑组件**：意图识别 → 任务规则 → 上下文管理 → 循环控制 → 答案打分，每个环节都是可替换子组件。
 - **多模型与自动路由**：一个 Agent 可装配多个模型配置，`routing.mode=auto` 时按标签（fast/reasoning/tool-use/long-context 等）、意图与上下文估算逐轮选择模型。
 - **工具生态**：内置工具（calculator、weather、web_search、shell、memory_write/search/forget）、YAML Skill、HTTP JSON-RPC MCP、私有能力动作。
+- **工具契约与权限**：统一 Invoker 在执行前校验类型、必填、枚举、额外字段、默认值与互斥参数；错误分为给模型的 `suggestion` 和给人的 `detail`。工具可声明 `read`/`write`/`irreversible` 副作用档位，会话工具权限上限默认 `read`；非只读工具必须声明幂等，同一个 `idempotencyKey` 的成功调用只执行一次。
 - **交互式授权**：Agent 执行需要授权的工具（如 shell）前弹出确认对话框，用户可批准或拒绝；headless 模式下默认拒绝，可通过 `headless-approval-policy` 配置放行。
 - **三级沙箱安全**：`LOCAL`（全盘访问）、`WORKSPACE`（限制工作区目录，检测路径逃逸）、`CLOUD`（隐藏 shell 工具，零文件访问），通过 YAML 配置切换。
+- **循环韧性**：瞬时故障（连接重置/超时/502/503/429）按指数退避+抖动自动重试，永久错误不重试；重试耗尽自动降级到备用模型；连续重复的工具结果触发停滞检测，以 `no_progress` 提前退出；模型返回非法 JSON 参数时回喂解析错误助其自纠。
+- **运行可观测**：会话级用量账本逐轮累计输入/输出/缓存读写 token，核算缓存命中率与加权成本并发布 `cache.usage` 事件；`trace-file` 开启 JSONL 轨迹落盘，每个事件一行、逐行刷写，中断不丢已记录事件。
+- **上下文成本控制**：超长工具结果自动截断、全文外置到记忆存储并留下召回指针；被裁剪的记忆同样附带 `memory_search` 召回指引；工具数量超阈值时启用 stub 延迟加载，完整参数定义在首次调用时才注入历史尾部，保持前缀稳定。
+- **全局时间预算**：`total-timeout-seconds` 限制单次对话总时长，耗尽后以 `timeout_budget` 可控退出；默认 0 为不限制。
+- **知识库检索与文档导入**：支持 `md`/`txt`/`log`/`json`，类路径存在 PDFBox、POI 时可解析 `pdf`/`docx`/`xlsx`；可按目录批量导入，也可通过 `knowledge_ingest` 给 Agent 一个文件路径按需导入。文本切块后持久化到 SQLite，`knowledge_search` 按稠密向量+关键词覆盖融合检索，命中片段带引用编号与相关度提示。
 - **分层记忆**：语义事实（PREFERENCE/DECISION/CONSTRAINT，TTL 90/180/365 天）、情景事件、会话窗口；事实取代链与重新激活；规则分类器；常驻记忆块按 token 预算注入上下文；支持 SQLite 持久化存储。
 - **执行预算**：按任务难度分档（easy/medium/hard → 候选 2/4/8），无工具调用首步支持 best-of-N 多数投票；规则验证器检查答案并触发最多 2 轮修订；计划结构校验器。
 - **工具自描述 UI**：工具通过 `Tool.ui()` 声明展示文字、icon、位置与激活方式，UI 加载工具后动态渲染；`jam.ui.features` 仅用于覆盖展示字段。
 - **私有能力安全模型**：权限清单 + 白名单 + 审计 + 方法级权限校验，不做进程沙箱。
-- **会话与事件**：`session.start`、`before.model.call`、`after.model.call`、`tool.after`、`session.end`、`logic.decision`、`interaction`。
+- **会话与事件**：`session.start`、`before.model.call`、`after.model.call`、`tool.after`、`session.end`、`logic.decision`、`interaction`、`model_retry`、`model_error`、`model_fallback`、`cache.usage`。
 - **双 UI**：零依赖原生 HTML 控制台、JavaFX 桌面控制台，均支持组件查看、对话、能力调用与审计查看；桌面 UI 支持工具执行授权对话框。
 - **可观测性**：Metrics、Tracer、AuditSink 均可替换；审计保留最近记录供 UI 查询。
 
@@ -109,6 +118,7 @@ Jam 是一个用 Java 17 编写的 Agent 开发框架。它把 Agent 拆分为�
 | `jam-orchestrator` | Planner、ActionExecutor、Reflector、AgentRouter |
 | `jam-components/jam-llm` | `ChatModel` / `LlmProvider`，内置 `mock`、`openai` |
 | `jam-components/jam-memory` | `MemoryStore`、`ContextAssembler` |
+| `jam-components/jam-knowledge` | 知识库：可扩展文档解析、切块、SQLite 存储、混合检索、`knowledge_search`/`knowledge_ingest` 工具 |
 | `jam-components/jam-tool` | `ToolInvoker`、内置工具、`ToolUi` 功能声明、Skill、MCP |
 | `jam-components/jam-agent` | `AgentRuntime`、`AgentDefinition`、`AgentSession`、`SandboxLevel` |
 | `jam-logic` | 逻辑组件、5 个子组件（意图/规则/上下文/循环/打分）、执行预算与验证器 |
@@ -244,7 +254,15 @@ jam:
         - memory_write
         - memory_search
         - memory_forget
+        - knowledge_search
+        - knowledge_ingest
+      tool-permission: read       # 会话工具权限上限：read | write | irreversible
       max-steps: 8
+      stall-limit: 2              # 连续 N 步工具结果相同则以 no_progress 退出，0 关闭
+      total-timeout-seconds: 0    # 单次对话全局时间预算（秒），0 为不限制
+      trace-file: ""              # JSONL 轨迹落盘文件，空为关闭
+      tool-result-max-chars: 4000 # 单条工具结果入上下文上限，超出截断并外置到记忆
+      tool-stub-threshold: 0      # 工具数超过该值时，超出的以 stub 进前缀，首调时注入完整定义
       capabilities:
         - workspace
   logic:
@@ -270,6 +288,10 @@ jam:
     scope: default
     resident-budget: 600      # token budget for the resident memory block
     window: 20                # recent session records loaded into context
+  knowledge:
+    enabled: false            # 开启知识库存储、目录导入与检索
+    dir: ""                   # 启动时批量导入的文档目录
+    db-path: ""               # SQLite 路径，空为系统临时目录/jam-knowledge.sqlite
   capability:
     mode: PERMISSIVE            # PERMISSIVE | STRICT
     whitelist: []
@@ -361,6 +383,13 @@ model:
 | `jam.application.name` | 应用名称，展示在 UI 与日志中 |
 | `jam.extension.dir` | 外部插件 jar 目录，默认 `./ext` |
 | `jam.agent.default.*` | 默认 Agent 的系统提示、模型、工具、能力、最大步数 |
+| `jam.agent.default.tools` | Agent 可见工具白名单 |
+| `jam.agent.default.tool-permission` | 会话工具权限上限：`read`（默认）、`write`、`irreversible`；低于工具声明档位的调用在执行前被拦截 |
+| `jam.agent.default.stall-limit` | 停滞检测：连续 N 步工具结果完全相同则以 `no_progress` 提前退出，默认 2，0 关闭 |
+| `jam.agent.default.total-timeout-seconds` | 单次对话全局时间预算（秒），耗尽以 `timeout_budget` 退出，默认 0（不限制） |
+| `jam.agent.default.trace-file` | JSONL 轨迹落盘文件路径（每事件一行、逐行刷写），空为关闭 |
+| `jam.agent.default.tool-result-max-chars` | 单条工具结果入上下文的字符上限（默认 4000），超出截断并外置到记忆存储，0 关闭外置 |
+| `jam.agent.default.tool-stub-threshold` | 工具 stub 延迟加载阈值：工具数超过该值时超出的以 stub 进前缀，首次调用时注入完整定义，默认 0（关闭） |
 | `jam.agent.default.sandbox-level` | 沙箱安全级别：`local`（全盘访问）、`workspace`（工作区限制）、`cloud`（无文件访问） |
 | `jam.agent.default.workspace-dir` | 工作区根目录（workspace 模式下限制 shell 的 cwd） |
 | `jam.agent.default.headless-approval-policy` | headless 模式下需要授权的工具策略：`deny`（默认阻止）、`allow`（放行） |
@@ -371,8 +400,13 @@ model:
 | `jam.logic.*` | 逻辑组件开关、引擎与各子组件实现名、打分阈值、上下文窗口 |
 | `jam.logic.execution.*` | 执行预算：mode（single/auto）、max-actions、max-revisions、候选档位 |
 | `jam.memory.*` | 分层记忆：enabled、scope、resident-budget（常驻块 token 预算）、window |
+| `jam.knowledge.*` | 知识库：enabled（默认关）、dir（启动导入的文档目录）、db-path（SQLite 路径） |
 | `jam.capability.mode` | `PERMISSIVE` 加载全部能力；`STRICT` 仅加载白名单 |
+| `jam.capability.enabled` | 能力子系统开关，`false` 整块跳过 CapabilityLoader 与 CapabilityHost，默认 `true` |
 | `jam.capability.audit.sink` | 审计输出目标 |
+| `jam.skills.root` | SKILL.md 目录技能的根目录，空为不启用目录技能 |
+| `jam.skills.mode` | SKILL.md 解析模式：`lenient`（默认，社区技能宽松降级）或 `strict`（按 spec 严格校验拒载） |
+| `jam.skills.python` | `run_skill_script` 调用的 Python 解释器路径，默认 `python` |
 | `jam.monitor.metrics/tracer` | 监控扩展实现名 |
 | `jam.ui.type` | 启动后自动打开的 UI 类型 |
 | `jam.ui.features` | 可选覆盖：按工具名覆盖 label/icon/tooltip/placement/激活状态/排序；无对应工具声明时创建带 `tools` 的独立功能 |
@@ -391,7 +425,21 @@ model:
 | `tool.invoker` | 工具调用与输出执行 |
 | `agent.runtime` / `agent.control` | Agent 循环与控制面 |
 
-其他组件（`config`、`audit`、`metrics`、`tracer`、`plugin-loader`、`tool.registry`、`orchestrator.*`、`capability.*`、`logic.*`、`ui.*`）会以 `active` / `disabled` / `skipped` 状态出现在组件清单中。
+其他组件（`config`、`audit`、`metrics`、`tracer`、`plugin-loader`、`tool.registry`、`orchestrator.*`、`capability.*`、`logic.*`、`ui.*`、`logic.answerSelector`、`logic.executionPolicy`）会以 `active` / `disabled` / `skipped` 状态出现在组件清单中。
+
+**可选能力开关**：以下能力可通过配置关闭，关闭后对应组件不装配、不出现在工具列表中：
+
+| 能力 | 开关 | 关闭效果 |
+| --- | --- | --- |
+| 知识库 | `jam.knowledge.enabled: false` | 不创建 KnowledgeStore，不注册知识检索工具 |
+| 逻辑引擎 | `jam.logic.enabled: false` | 不装配 IntentClassifier / RuleEngine / LoopController 等，Agent 直接走模型循环 |
+| 能力子系统 | `jam.capability.enabled: false` | 不加载 CapabilityLoader / CapabilityHost，无私有能力动作 |
+| 目录技能 | `jam.skills.root` 留空 | 不注册 load_skill / read_skill_resource / run_skill_script |
+| MCP Server | `jam.mcp.servers` 留空 | 不注册 MCP 工具 |
+| 轨迹落盘 | `jam.agent.default.trace-file` 留空 | 不启动 JsonlTraceExporter |
+| UI | `jam.ui.type: none` | 不启动任何 UI |
+
+**可选模块依赖**：`jam-knowledge` 和 `jam-capability-loader` 在 `jam-bootstrap` 中标记为 `<optional>`，下游项目不引入这两个 jar 即自动无该能力——classpath 上没有就没有。
 
 ```java
 // 查看组件清单
@@ -484,6 +532,32 @@ jam:
 
 `store: persistent` 使用 `jam-memory-sqlite` 模块，语义事实存储在 SQLite 数据库中（默认路径 `系统临时目录/jam-memory.sqlite`），进程重启后自动重建倒排索引和向量索引。倒排索引使用中文二元组分词（BigramTokenizer），向量索引使用 256 维哈希嵌入（HashEmbedder），检索时三路融合评分（向量余弦 0.50 + 关键词覆盖率 0.32 + 时间衰减 0.10 + 重要度 0.08）。`jam-memory` 核心模块保持纯接口零外部依赖，SQLite 实现为独立可选子模块。
 
+### 知识库：文档解析、导入与检索
+
+知识库导入采用“文件路径 → 解析纯文本 → 切块 → 持久化 → 建索引”的流程。原始文件不入库，SQLite 的 `documents` 表保存标题、来源路径和导入时间，`chunks` 表保存片段编号、来源、顺序与文本；启动时从已持久化片段重建内存词项和向量索引。
+
+```text
+本地文件路径
+  -> ParserRegistry 按扩展名选择 DocumentParser
+  -> 提取纯文本
+  -> DocumentChunker（约 500 字符/片，重叠 60 字符）
+  -> SQLite 持久化 + 内存索引
+  -> knowledge_search（稠密向量 0.3 + 关键词覆盖 0.7）
+```
+
+内置纯文本解析支持 `md`、`txt`、`log`、`json`。PDFBox 在类路径时自动注册 `pdf` 解析器，POI OOXML 在类路径时自动注册 `docx` 和 `xlsx` 解析器；两种库在 `jam-knowledge` 中均为可选依赖，不使用复杂文档时不会强制引入。`jam-example-cli` 已带上解析依赖，可直接体验。
+
+| 导入方式 | 用法 |
+| --- | --- |
+| 启动目录导入 | 配置 `jam.knowledge.dir`，启动时导入目录中已支持格式的文件 |
+| Agent 按需导入 | 将 `knowledge_ingest` 加入工具白名单，对话中提供文件路径；该工具需激活并逐次授权 |
+| Java/UI 调用 | `JamApplication.importKnowledgeDocument(path)`，或 `UiContext.importKnowledgeDocument(path)` |
+| HTTP 调用 | `POST /api/knowledge/import`，请求体 `{"path":"D:\\docs\\manual.pdf"}` |
+
+同一路径重复导入会替换旧片段，避免产生重复文档。`JamApplication.knowledgeSupportedExtensions()`、`knowledgeChunkCount()` 及对应 `UiContext` 方法可供 UI 查询当前能力和片段数；`/api/state` 同时返回 `knowledgeExtensions`、`knowledgeChunks`。
+
+新增格式只需实现 `DocumentParser` 并通过 `ParserRegistry.register(...)` 注册。解析器只负责把文件转换为文本，切块、存储和检索无需重复实现。当前实现提取 PDF/Office 文本，不包含 OCR、扫描件识别或复杂版面还原。
+
 ### 执行预算与验证
 
 `jam-logic` 的执行层在 Agent 循环中引入 test-time compute 控制：
@@ -530,11 +604,46 @@ jam:
       max-candidates: 8
 ```
 
+## 循环韧性（重试、降级与停滞检测）
+
+Agent 循环对常见故障有显式处置，不会中途崩溃或无限空转：
+
+**模型调用重试**：异常按"同样的请求再发一次，结果是否可能不同"分类——
+
+| 类别 | 判定 | 处置 |
+|------|------|------|
+| 瞬时故障 | 连接重置、超时、HTTP 429/502/503 | 最多重试 2 次，指数退避（500ms 起倍增）+ 30% 抖动 |
+| 永久故障 | HTTP 400/401/403 等 | 不重试，直接判定失败 |
+
+重试与失败均发布事件（`model_retry` 带 attempt 与 delayMs、`model_error`）；重试耗尽后以 `finishReason=model_error` 可控退出，轨迹完整保留。
+
+**失败降级**：重试耗尽后若配置了 `routing.fallback` 且备用模型不同于当前模型，自动切换备用模型重试（发布 `model_fallback` 事件）；全局时间预算已耗尽时不再降级。
+
+**停滞检测**：循环逐轮记录工具结果签名（工具名+输出），连续 `stall-limit` 步完全相同说明任务无进展，以 `finishReason=no_progress` 提前退出，不再空耗步数预算。工具结果不同则视为仍在推进，不误判。
+
+**脏参数回喂**：模型返回的工具参数不是合法 JSON 时，解析错误作为工具执行错误回填（带字段级错误详情），模型可在下一轮自行修正，循环不中断。
+
+**全局时间预算**：`total-timeout-seconds` 限制单次对话总时长（单调时钟计量），耗尽后以 `finishReason=timeout_budget` 退出；默认 0 为不限制。
+
+## 上下文成本控制
+
+**长结果外置**：单条工具结果超过 `tool-result-max-chars`（默认 4000 字符）时，全文写入记忆存储，上下文中只保留截断头部加一条召回指针（指引模型调用 `memory_search` 取回完整内容）——截断不丢信息。
+
+**裁剪指针**：初始记忆窗口被裁剪时，上下文同样留下带召回路径的指针，而非默默丢弃。
+
+**工具 stub 延迟加载**：工具数量超过 `tool-stub-threshold` 时，超出的工具仅以 stub（名称+一句话描述+空 schema）进入工具声明，缩小静态前缀；模型首次调用某 stub 工具时，完整参数定义注入到历史尾部并请模型重新调用，前缀字节保持不变（对提示缓存友好）。
+
+## 用量账本与轨迹落盘
+
+**会话用量账本**：逐轮累计输入/输出/缓存读取/缓存写入四类 token，核算缓存命中率（缓存读取 ÷ 总输入）与加权成本（新输入 ×1 + 缓存读取 ×0.1 + 缓存写入 ×1.25）。每轮发布 `cache.usage` 事件，会话结束输出汇总日志。缓存命中字段同时兼容 `prompt_tokens_details.cached_tokens`（OpenAI 风格）与 `prompt_cache_hit_tokens`（DeepSeek 风格）。
+
+**JSONL 轨迹**：配置 `trace-file` 后，事件总线上的全部事件（含 `model_retry`、`model_fallback`、`cache.usage` 等）按行追加写入、逐行刷盘，进程中断时已落盘行完整可用，可按行解析复盘任意一次运行。
+
 ## 工具与私有能力
 
 ### 内置工具、Skill 与 MCP
 
-- **内置工具**：`calculator`、`weather`、`web_search`、`shell`、`memory_write`/`memory_search`/`memory_forget`。
+- **内置工具**：`calculator`、`weather`、`web_search`、`shell`、`memory_write`/`memory_search`/`memory_forget`、`knowledge_search`/`knowledge_ingest`（后两者需启用知识库）。
 - **web_search**：默认使用 Bing HTML 搜索（`cn.bing.com`），国内可直接访问，无需 API Key 和代理。支持结果质量评估与自动重试：首次搜索结果过少或缺少摘要时，自动简化查询词重试一次。可通过 `-Djam.web-search.endpoint` 或 `JAM_WEB_SEARCH_ENDPOINT` 指向兼容的 JSON 搜索服务（`{query}` 为查询占位符）；通过 `-Djam.web-search.proxy=host:port` 或 `JAM_WEB_SEARCH_PROXY` 配置 HTTP 代理。该工具声明"联网搜索"触发式功能（globe 图标）。
 - **shell**：在宿主机执行命令并返回 exit code、stdout 和 stderr。Windows 使用 `cmd.exe /c`，其他系统使用 `/bin/sh -c`。该工具声明需要**逐次授权**的触发式功能（desktop 图标）——每次执行前弹出确认对话框，用户批准后才执行。安全配置：
   - `-Djam.shell.timeout-seconds=30`：单条命令超时（默认 30 秒，上限 300）。
@@ -559,13 +668,89 @@ jam:
   responseTemplate: "echo: {input}"
   ```
 
-- **MCP**：通过 HTTP JSON-RPC 接入远程 MCP Server（`initialize` / `tools/list` / `tools/call`）。
+- **MCP（宿主侧客户端）**：jam 定位为 MCP 宿主，只实现客户端，不暴露 MCP 服务端。连接远程 Server 时优先发 `server/discover` 无状态探测，服务端不认识该方法时自动回退旧版 `initialize` 握手并按应答协商协议版本（支持 2026-07-28 / 2025-11-25）。每个请求自描述：身份信息放 `params._meta`（协议版本 + clientInfo + clientCapabilities），路由信息放 `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` 请求头，网关仅凭头部即可路由。`tools/call` 的业务错误以 `isError=true` 映射为 `ToolResult.error`，与协议错误分离。远程工具按 `annotations.readOnlyHint`/`destructiveHint` 映射权限档位。
 
   ```bash
   -Djam.mcp.endpoint=http://127.0.0.1:3000/mcp
   -Djam.mcp.api-key=...
-  # 或环境变量 JAM_MCP_ENDPOINT / JAM_MCP_API_KEY
+  -Djam.mcp.protocol-version=2026-07-28   # 可选，默认最新支持版本
+  -Djam.mcp.client-name=my-agent          # 可选，客户端身份
+  # 或环境变量 JAM_MCP_ENDPOINT / JAM_MCP_API_KEY / JAM_MCP_PROTOCOL_VERSION
   ```
+
+- **多 Server 与同名冲突**：`jam.mcp.servers` 支持配置多个远程 Server，每项含 `id`（命名空间）、`endpoint`、`api-key`、`protocol-version`；未配置时回退上述单 Server 属性。
+
+  ```yaml
+  jam:
+    mcp:
+      servers:
+        - id: asset
+          endpoint: http://127.0.0.1:3001/mcp
+          api-key: ${ASSET_MCP_KEY}
+        - id: inspect
+          endpoint: http://127.0.0.1:3002/mcp
+  ```
+
+  不同 Server 暴露同名工具时，冲突名只以限定名 `namespace.tool`（如 `asset.get_summary`）暴露给模型与目录；直接调裸名会被拒绝，错误建议列出全部限定名候选。限定名只存在于暴露层，转发给服务端时永远使用裸名，远程 Server 无需感知命名空间。无冲突的工具名不受影响，白名单同时认裸名与限定名。单个 Server 不可达时降级为空清单（记录告警），不影响其他 Server 注册。
+
+- **清单 TTL 缓存**：每个 Server 的 `tools/list` 可声明 `ttlMs`（清单能信多久）与 `cacheScope`。新鲜期内读取不触上游；第一个越过过期点的读取懒刷新，Invoker 随之重建目录索引；刷新失败回落旧清单，失败重试按秒级退避，不每次阻塞在网络超时上。`cacheScope: private` 的清单不复用缓存副本，每次读取回源（jam 只有一个目录消费方，按保守语义处理）；未声明 `ttlMs` 时按客户端默认 60 秒缓存。
+
+- **令牌不出客户端**：`api-key` 只出现在发往对应 Server 的 `Authorization` 头里。所有离开客户端的内容——调用结果、工具清单（名称/描述/入参 Schema）、协议错误消息——出口前逐字扫描所持有令牌，命中即替换为 `[REDACTED]`，替换次数计入 `McpClient.scrubHits()` 运维记录；模型可见面 0 命中。
+
+### 工具契约、权限与幂等
+
+所有工具调用都经过 `DefaultToolInvoker`，Agent 循环、私有能力 `AgentControl.invokeTool` 和直接编程调用共享同一套参数、权限与幂等检查。
+
+**描述**：普通工具继续使用一句话描述。同域工具容易混淆时，可用 `ToolDescription` 声明“用途、何时用、何时不用、参数语义、返回结构、错误含义”六段，注册时统一渲染。手写描述与六段模板不能同时提供，否则注册失败。内置的记忆与知识库检索工具已使用该模板，重点写明“何时不用”来排除近邻工具。
+
+**参数契约**：`parametersJson` 不再只是给模型看的声明，调用前会强制检查：
+
+- 对象属性类型（`string`/`integer`/`number`/`boolean`/`object`/`array`/`null`）、`required` 与数组 `items`。
+- `enum` 取值、`default` 注入、`additionalProperties=false`；未声明可选参数默认值会在注册时失败，`idempotencyKey` 为保留信封参数可例外。
+- `oneOf` 必须恰好匹配一个分支，`allOf` 必须全部匹配，支持互斥参数组。
+- 额外字段、类型错误、枚举越界和互斥冲突都会阻止业务函数执行，并返回字段路径、正确类型示例与修正动作。
+
+当前实现覆盖工具契约常用子集，不等同于完整 JSON Schema 2020-12；`pattern`、数值区间等未实现。
+
+**两套错误消息**：`ToolResult` 在 `ok/error` 之外增加 `suggestion` 与 `detail`。`suggestion` 随 `error` 回喂模型，指出具体字段和修正方法；`detail` 只保留在结果对象与日志中供人排查。工具抛出的未捕获异常由 Invoker 统一包装，模型无需处理协议异常。
+
+**三档权限**：工具通过 `ToolDescriptor` 声明副作用档位：
+
+| 档位 | 含义 | 内置示例 |
+| --- | --- | --- |
+| `read` | 只读，无副作用；也是未声明工具的默认档位 | calculator、weather、web_search、memory_search、knowledge_search |
+| `write` | 可覆盖或可撤销的写入 | memory_write、knowledge_ingest |
+| `irreversible` | 不可撤销 | shell、memory_forget |
+
+调用前比较“工具所需档位”和“会话工具权限上限”，不足时直接拦截并返回所需档位、当前上限与提升方式。这里的“上限”不是 token 额度，也不是可调用次数，不会逐次扣减；它只约束一个会话允许工具产生多大的副作用。
+
+| 使用场景 | 建议配置 | 说明 |
+| --- | --- | --- |
+| 普通问答、查询、文档检索 | `read` | 只允许计算和查询，是最小权限默认值 |
+| 长期记忆、知识库导入、可覆盖写入 | `write` | 允许可恢复或重复导入不会产生新增副作用的操作 |
+| shell、删除记忆、删除附件等操作 | `irreversible` | 操作可能不可撤销，应只授予受信任会话 |
+
+会话上限通常由部署方通过 YAML 初始化；应用代码也可以基于用户角色或业务条件在 `AgentRequest` 中提升，提升保存在当前 `AgentSession` 后续轮次。该配置不随 `userId` 自动变化，是否把用户身份映射为权限等级由上层应用决定。
+
+```yaml
+jam:
+  agent:
+    default:
+      tool-permission: read   # 安全默认；按需提升为 write 或 irreversible
+```
+
+编程调用可对单个请求覆盖，并在当前 `AgentSession` 后续轮次保持：
+
+```java
+AgentRequest request = AgentRequest.of("删除附件")
+        .withToolPermission(ToolPermission.IRREVERSIBLE);
+```
+
+会话工具权限上限独立于功能激活、单次人工授权和文件沙箱：`approvalRequired` 确认只表示“允许本次工具执行”，不会改变当前会话权限；权限不足时 Invoker 在执行前拦截，并让模型收到包含提升方式的 `suggestion`。当前版本暂不支持在对话中通过确认框直接提升会话权限，也不提供对应的 UI 按钮或 HTTP 提权端点；上层应用必须通过配置或 `AgentRequest` 显式授予。后续若增加对话内提权，应单独引入允许范围和 `irreversible` 单独确认策略。
+
+**幂等**：`write` 与 `irreversible` 工具必须声明 `idempotent=true`，否则注册失败，防止未来重试机制重复制造副作用。调用参数可带保留键 `idempotencyKey`；Invoker 在业务调用前剥离该键，并按 `会话 + 工具 + 幂等键` 缓存成功结果。同键重复调用直接返回首次结果，不会再次执行工具；失败结果不缓存，便于修正后重试。缓存位于进程内存，生命周期与 Invoker 相同。
+
+Skill 清单可声明 `permission` 与 `idempotent`。MCP 工具按标准 `annotations.readOnlyHint`、`destructiveHint` 映射档位，未提供提示的非只读工具按 `write` 处理；因此远程 Schema 同样需要为可选参数声明默认值。
 
 ### 私有能力（Capability）
 
@@ -613,9 +798,10 @@ jam:
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
 | `/` | GET | 单页控制台 |
-| `/api/state` | GET | 应用名、组件清单、能力清单、工具声明的功能清单 |
+| `/api/state` | GET | 应用名、组件清单、能力清单、工具声明的功能清单、知识库片段数与支持的格式 |
 | `/api/chat` | POST | `{"sessionId":"default","input":"...","features":["web_search"]}` |
 | `/api/action` | POST | `{"capabilityId":"workspace","action":"summarizeWorkspace","arguments":{}}` |
+| `/api/knowledge/import` | POST | `{"path":"D:\\docs\\manual.pdf"}`，解析并导入知识库，返回结果与片段数 |
 | `/api/audit?limit=50` | GET | 最近审计记录 |
 | `/api/health` | GET | 健康检查 |
 
@@ -687,28 +873,104 @@ WORKSPACE 模式的路径逃逸检测覆盖：`../` 相对路径、Windows 盘�
 
 ## 扩展开发
 
-### 自定义 SPI 扩展
+### SPI 扩展点一览
 
-1. 实现扩展接口（如 `ChatModel`、`MemoryStore`、`IntentClassifier`）。
+jam 通过 `@SPI` 注解 + `ExtensionLoader` 实现 Dubbo 风格的扩展机制。`ExtensionLoader` 按以下顺序扫描：`META-INF/jam/internal/` → `META-INF/jam/` → `META-INF/services/`。以下 21 个扩展点全部可替换：
+
+| 扩展点 | 默认实现 | 模块 | 配置项 / 说明 |
+| --- | --- | --- | --- |
+| `AgentRuntime` | `DefaultAgentRuntime` | jam-agent | `configure(Map)` 批量注入全部依赖 |
+| `ToolInvoker` | `DefaultToolInvoker` | jam-tool | `setToolProviders` / `setAllowedTools` 接口方法 |
+| `ToolProvider` | 无（多实现并存） | jam-tool | SPI 自动发现全部注册实现；`configure(Map)` 注入依赖 |
+| `MemoryStore` | `in-memory` | jam-memory | `jam.memory.store` |
+| `ContextAssembler` | `default` | jam-memory | — |
+| `ChatModel` | 无 | jam-llm | 由 `LlmProvider` 创建 |
+| `LlmProvider` | `openai` | jam-llm | `jam.agent.default.model.provider` |
+| `Planner` | `simple` | jam-orchestrator | — |
+| `ActionExecutor` | `default` | jam-orchestrator | — |
+| `Reflector` | `default` | jam-orchestrator | — |
+| `AgentRouter` | `default` | jam-orchestrator | `jam.agent.default.routing.mode` |
+| `LogicEngine` | `default` | jam-logic | `jam.logic.engine`；`jam.logic.enabled: false` 整块跳过 |
+| `IntentClassifier` | `rule` | jam-logic | `jam.logic.intent` |
+| `TaskRuleEngine` | `default` | jam-logic | `jam.logic.rules` |
+| `ContextManager` | `default` | jam-logic | `jam.logic.context` |
+| `LoopController` | `default` | jam-logic | `jam.logic.loop` |
+| `AnswerScorer` | `default` | jam-logic | `jam.logic.scorer` |
+| `Verifier` | `default` | jam-logic | — |
+| `AnswerSelector` | `vote` | jam-logic | SPI 自动发现 |
+| `ExecutionPolicy` | `default` | jam-logic | SPI 自动发现，`configure(Map)` 接收执行参数 |
+| `UiProvider` | 无 | jam-ui-api | `jam.ui.type` |
+| `AuditSink` | `logging` | jam-monitor | `jam.capability.audit.sink` |
+| `MetricsCollector` | `simple` | jam-monitor | `jam.monitor.metrics` |
+| `Tracer` | `noop` | jam-monitor | `jam.monitor.tracer` |
+| `Transport` | `http` | jam-protocol | — |
+| `Serializer` | `json` | jam-protocol | — |
+| `AgentCapability` | 无 | jam-capability-api | 插件 classloader 加载 |
+
+### 注册自定义扩展
+
+1. 实现扩展接口。
 2. 在 `src/main/resources/META-INF/jam/<接口全限定名>` 中声明：
 
    ```properties
    my-impl=com.example.MyImpl
    ```
 
-3. 在配置中引用名称，例如 `jam.logic.intent: my-impl`。
+3. 对于有配置项的扩展，在 YAML 中指定名称，例如 `jam.logic.intent: my-impl`。`ToolProvider`、`AnswerSelector`、`ExecutionPolicy` 等无配置项的扩展点会自动发现全部注册实现。
 
-`ExtensionLoader` 按以下顺序扫描：`META-INF/jam/internal/` → `META-INF/jam/` → `META-INF/services/`。
+### ToolProvider 自动发现
 
-### 替换默认子组件
+`ToolProvider` 标注了 `@SPI`，装配器启动时通过 `ExtensionLoader.getSupportedExtensions()` 遍历所有注册实现并自动加入工具注册表。开发者只需把自己的实现注册到 `META-INF/jam/io.jam.tool.ToolProvider`，无需修改装配代码。
+
+如果 Provider 需要运行时依赖（如 `MemoryStore`），实现 `configure(Map<String, Object>)` 方法从组件 map 中取：
 
 ```java
-DefaultLogicEngine engine = new DefaultLogicEngine();
-engine.setIntentClassifier(new MyIntentClassifier());
-engine.setAnswerScorer(new MyAnswerScorer());
+public class MyProvider implements ToolProvider {
+    private MemoryStore store;
+
+    @Override
+    public void configure(Map<String, Object> components) {
+        Object memory = components.get("memoryStore");
+        if (memory instanceof MemoryStore ms) {
+            this.store = ms;
+        }
+    }
+
+    @Override
+    public String name() { return "my"; }
+
+    @Override
+    public List<Tool> tools() { /* ... */ }
+}
 ```
 
-也可以通过 `jam.logic.intent`、`jam.logic.rules`、`jam.logic.context`、`jam.logic.loop`、`jam.logic.scorer` 直接指定扩展名。
+组件 map 在装配时填充，当前包含的 key：`memoryStore`、`contextAssembler`、`config`、`toolInvoker`、`eventBus`、`definition`、`planner`、`actionExecutor`、`reflector`、`router`、`models`、`modelProfiles`、`verifier`、`answerSelector`、`executionPolicy`、`logicEngine`。
+
+### AgentRuntime 与 ToolInvoker 的替换
+
+这两个核心接口通过 `configure(Map)` / `setToolProviders` / `setAllowedTools` 方法完成依赖注入，装配器不转型为具体类。替换实现只需：
+
+1. 实现 `AgentRuntime`（或 `ToolInvoker`）接口。
+2. 注册到 `META-INF/jam/io.jam.agent.AgentRuntime`（或 `io.jam.tool.ToolInvoker`）。
+3. 在配置中指定名称，或覆盖默认实现名。
+
+`DefaultAgentRuntime.configure(Map)` 从组件 map 取 14 个组件 + 4 个配置标量（`longContextThreshold`、`fallbackModel`、`memoryScope`、`residentBudget`），自定义实现可以按需取用。
+
+### 替换逻辑子组件
+
+逻辑引擎的五个子组件全部走 SPI，可以单独替换：
+
+```yaml
+jam:
+  logic:
+    intent: my-intent-classifier
+    rules: my-rule-engine
+    context: my-context-manager
+    loop: my-loop-controller
+    scorer: my-answer-scorer
+```
+
+也可以通过 `jam.logic.enabled: false` 整块关闭逻辑引擎。
 
 ### 外部插件
 
@@ -720,6 +982,13 @@ engine.setAnswerScorer(new MyAnswerScorer());
 JamBootstrap.start(config)
   -> ConfigValidator 校验配置
   -> ComponentAssembler 装配内核与组件
+       -> 构建 component map（内存、上下文、配置）
+       -> SPI 自动发现 ToolProvider，configure() 注入依赖
+       -> SPI 加载 ToolInvoker，setToolProviders / setAllowedTools
+       -> SPI 加载 Planner / ActionExecutor / Reflector / Router / Verifier
+       -> SPI 加载 AnswerSelector / ExecutionPolicy
+       -> SPI 加载 AgentRuntime，configure(Map) 批量注入全部依赖
+       -> 条件装配：知识库 / 逻辑引擎 / 能力子系统 / 目录技能 / MCP / 轨迹 / UI
        -> 注册 ComponentInventory
        -> 加载插件与私有能力
        -> 校验必需组件
@@ -756,13 +1025,15 @@ mvn -pl jam-logic,jam-ui/jam-ui-html,jam-examples/jam-example-cli -am test
 - `jam-protocol`：JSON 序列化。
 - `jam-capability-loader`：能力加载、白名单、权限守卫。
 - `jam-logic`：意图识别、规则、上下文裁剪、打分、循环控制、执行预算档位、投票选择、验证器。
-- `jam-ui-html`：HTTP 端点（state / chat / index）、功能清单与激活参数透传。
+- `jam-ui-html`：HTTP 端点（state / chat / knowledge import / index）、功能清单与激活参数透传。
 - `jam-orchestrator`：多模型装配、`fixed`/`auto` 路由与标签评分、计划校验器。
-- `jam-bootstrap`：从工具声明派生 UI 功能、配置覆盖、未激活隐藏工具。
-- `jam-tool`：web_search 结果解析（JSON + Bing HTML）、maxResults、缺失参数处理、工具 UI 声明、ShellTool 命令执行与 allowlist。
-- `jam-agent`：工具执行授权（approve/deny）、headless 模式（deny/allow）、沙箱级别过滤（CLOUD 隐藏 shell、LOCAL 保留 shell）、WORKSPACE 路径逃逸检测（`../`、Windows 绝对路径、深层遍历、工作区内路径放行）。
+- `jam-bootstrap`：从工具声明派生 UI 功能、配置覆盖、未激活隐藏工具、YAML 多 MCP Server 装配限定名路由冒烟、全接口装配零强转型（AgentRuntime/ToolInvoker 走 SPI + configure）、可选能力条件装配（知识库/逻辑引擎/能力子系统/目录技能）、AnswerSelector/ExecutionPolicy SPI 化。
+- `jam-tool`：web_search 结果解析（JSON + Bing HTML）、maxResults、缺失参数处理、工具 UI 声明、ShellTool 命令执行与 allowlist、六段描述冲突、严格参数校验与默认值、字段级纠错建议、三档权限矩阵、非只读工具幂等声明、同键调用去重、MCP 客户端协议（discover 优先与旧握手回退、`_meta` 身份与路由头、版本协商、业务错误映射）、双 Server 同名冲突限定名路由（裸名拒绝带候选、转发恒用裸名、权限档位保留）、MCP 清单 TTL 缓存（新鲜期不触上游、过期懒刷新、失败回落旧清单与重试退避、private 不复用、默认 TTL 兜底、过期后 Invoker 重建索引）、出口令牌清扫（调用结果/清单/协议错误 0 命中与命中计数）、SKILL.md 目录技能（严格/宽松双模式解析、两级发现、渐进披露三工具条件注册、四道闸、安装器与 zip-slip 防护）、YAML 技能加载失败隔离与校验降级、ToolProvider/ToolInvoker SPI 化与接口注入。
+- `jam-agent`：工具执行授权（approve/deny）、headless 模式（deny/allow）、沙箱级别过滤（CLOUD 隐藏 shell、LOCAL 保留 shell）、WORKSPACE 路径逃逸检测（`../`、Windows 绝对路径、深层遍历、工作区内路径放行）、会话工具权限上限默认只读与显式授权跨轮保持、停滞检测（重复结果退出/不同结果不误判）、脏参数回喂、模型重试（瞬时重试/永久不重试/耗尽可控退出）、失败降级与预算闸门、全局时间预算、长结果外置与召回指针、stub 延迟加载、JSONL 轨迹落盘、会话用量账本。
+- `jam-llm`：用量归一（缓存读取与新输入拆分，兼容 OpenAI 与 DeepSeek 两种报文字段）。
 - `jam-memory`：事实写入/取代/重新激活、TTL 过期、搜索、常驻块渲染、规则分类器。
 - `jam-memory-sqlite`：SQLite 持久化存储、scope 隔离、重启重建索引、三路融合评分。
+- `jam-knowledge`：纯文本/PDF/DOCX/XLSX 解析、按路径导入、文档切块、重复导入幂等替换、重启后索引重建、混合检索命中、检索工具引用编号与提示。
 - `jam-example-cli`：完整工具循环、能力动作审计、UI 自动启动、功能激活门控。
 
 ## 项目结构
@@ -781,7 +1052,7 @@ jam/
 │   ├── jam-llm/                # Mock / OpenAI 兼容模型
 │   ├── jam-memory/             # 记忆接口与上下文（纯接口，零外部依赖）
 │   ├── jam-memory-sqlite/      # SQLite 持久化存储实现（可选）
-│   ├── jam-tool/               # 工具、Skill、MCP
+│   ├── jam-tool/               # 工具、Skill（YAML + SKILL.md）、MCP
 │   └── jam-agent/              # Agent 运行时、沙箱安全
 ├── jam-capability/
 │   ├── jam-capability-api/     # 能力接口与权限
@@ -803,6 +1074,9 @@ jam/
 - `shell` 工具以宿主进程权限执行命令，每次执行需用户确认授权；`LOCAL` 模式下无路径限制，`WORKSPACE` 模式限制在工作区目录内，`CLOUD` 模式下工具不可见。
 - 分层记忆的语义事实抽取为 Agent 主动写入（通过 `memory_write` 工具），框架未自动从对话中提取事实。
 - UI 面向单机管理场景，未内置鉴权与多租户。
+- 工具参数校验覆盖常用 JSON Schema 子集，不支持完整 2020-12 关键字；`idempotencyKey` 去重缓存在进程内存中，重启后不保留。
+- 会话工具权限上限默认 `read`，需要写入或不可逆操作时须显式配置 `tool-permission`，或在单个 `AgentRequest` 中提升。
+- MCP 工具按服务端 `annotations` 推断档位；远程入参 Schema 的可选字段需要声明默认值，否则会因严格契约注册失败。jam 只实现 MCP 客户端（宿主侧），不提供 MCP 服务端。
 - 当前为 `0.1.0-SNAPSHOT`，API 可能调整。
 
 ## 贡献

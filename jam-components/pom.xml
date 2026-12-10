@@ -16,6 +16,7 @@
         <module>jam-llm</module>
         <module>jam-memory</module>
         <module>jam-memory-sqlite</module>
+        <module>jam-knowledge</module>
         <module>jam-tool</module>
         <module>jam-agent</module>
     </modules>

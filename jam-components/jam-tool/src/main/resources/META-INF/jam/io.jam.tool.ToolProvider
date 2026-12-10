@@ -1,3 +1,4 @@
 builtin=io.jam.tool.builtin.BuiltinToolProvider
+memory=io.jam.tool.builtin.MemoryToolProvider
 skill=io.jam.tool.skill.SkillToolProvider
 mcp=io.jam.tool.mcp.McpToolProvider

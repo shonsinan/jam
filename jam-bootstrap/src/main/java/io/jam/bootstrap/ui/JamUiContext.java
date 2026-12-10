@@ -93,6 +93,21 @@ public class JamUiContext implements UiContext {
                 .toList();
     }
 
+    @Override
+    public String importKnowledgeDocument(String path) {
+        return application.importKnowledgeDocument(path);
+    }
+
+    @Override
+    public List<String> knowledgeSupportedExtensions() {
+        return application.knowledgeSupportedExtensions();
+    }
+
+    @Override
+    public int knowledgeChunkCount() {
+        return application.knowledgeChunkCount();
+    }
+
     private UiComponentInfo toComponent(ComponentInfo info) {
         return new UiComponentInfo(info.id(), info.name(), info.layer(), info.type(),
                 info.implementation(), info.required(), info.status(), info.features());

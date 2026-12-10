@@ -36,6 +36,7 @@ final class UiHttpServer {
         server.createContext("/api/state", this::handleState);
         server.createContext("/api/chat", this::handleChat);
         server.createContext("/api/action", this::handleAction);
+        server.createContext("/api/knowledge/import", this::handleKnowledgeImport);
         server.createContext("/api/audit", this::handleAudit);
         server.createContext("/api/health", exchange -> writeJson(exchange, 200, Map.of("status", "UP")));
     }
@@ -76,7 +77,22 @@ final class UiHttpServer {
         state.put("components", context.components());
         state.put("capabilities", context.capabilities());
         state.put("features", context.features());
+        state.put("knowledgeChunks", context.knowledgeChunkCount());
+        state.put("knowledgeExtensions", context.knowledgeSupportedExtensions());
         writeJson(exchange, 200, state);
+    }
+
+    private void handleKnowledgeImport(HttpExchange exchange) throws IOException {
+        try {
+            Map<String, Object> body = readJson(exchange);
+            String path = String.valueOf(body.getOrDefault("path", ""));
+            String result = context.importKnowledgeDocument(path);
+            writeJson(exchange, 200, Map.of(
+                    "result", result,
+                    "chunks", context.knowledgeChunkCount()));
+        } catch (RuntimeException e) {
+            writeJson(exchange, 500, Map.of("error", String.valueOf(e.getMessage())));
+        }
     }
 
     @SuppressWarnings("unchecked")
