@@ -1,1 +1,2 @@
 default=io.jam.logic.context.DefaultContextManager
+knowledge-aware=io.jam.logic.context.KnowledgeAwareContextManager

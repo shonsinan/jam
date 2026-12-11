@@ -56,7 +56,12 @@ Jam 是一个用 Java 17 编写的 Agent 开发框架。它把 Agent 拆分为�
 
 - **Dubbo 风格 SPI**：`@SPI`、`@Adaptive`、`@Activate`、Wrapper、Setter 注入，支持按名称选择扩展。
 - **默认核心组件**：Mock / OpenAI 兼容模型、内存存储、上下文装配、工具调用、Agent 循环全部开箱可用。
-- **逻辑组件**：意图识别 → 任务规则 → 上下文管理 → 循环控制 → 答案打分，每个环节都是可替换子组件。
+- **逻辑组件**：意图识别 → 任务规则 → 上下文管理 → 循环控制 → 答案打分，每个环节都是可替换子组件。支持 LLM 驱动的语义意图识别、LLM 答案评分、事实一致性验证与自适应循环控制。
+- **工具并行执行**：模型一次返回多个 tool_call 时自动并行执行（`CompletableFuture`），按原始顺序收集结果，降低多工具场景延迟。
+- **Plan 驱动执行**：`plan-driven: true` 时按 Plan 步骤顺序执行（think → tool → respond），Plan 从"建议性路标"变为"控制流"。
+- **循环内上下文刷新**：`context-refresh-interval` 每隔 N 步重建上下文，让模型看到循环中发现的新信息。
+- **自动事实抽取**：`auto-fact-extraction: true` 时每次对话结束后自动用 LLM 提取语义事实写入记忆，跨会话积累知识。
+- **知识感知上下文**：`KnowledgeAwareContextManager` 在上下文构建时自动预检索知识库 Top 3 片段注入，不依赖模型自觉调用 `knowledge_search`。
 - **多模型与自动路由**：一个 Agent 可装配多个模型配置，`routing.mode=auto` 时按标签（fast/reasoning/tool-use/long-context 等）、意图与上下文估算逐轮选择模型。
 - **工具生态**：内置工具（calculator、weather、web_search、shell、memory_write/search/forget）、YAML Skill、HTTP JSON-RPC MCP、私有能力动作。
 - **工具契约与权限**：统一 Invoker 在执行前校验类型、必填、枚举、额外字段、默认值与互斥参数；错误分为给模型的 `suggestion` 和给人的 `detail`。工具可声明 `read`/`write`/`irreversible` 副作用档位，会话工具权限上限默认 `read`；非只读工具必须声明幂等，同一个 `idempotencyKey` 的成功调用只执行一次。
@@ -71,7 +76,7 @@ Jam 是一个用 Java 17 编写的 Agent 开发框架。它把 Agent 拆分为�
 - **执行预算**：按任务难度分档（easy/medium/hard → 候选 2/4/8），无工具调用首步支持 best-of-N 多数投票；规则验证器检查答案并触发最多 2 轮修订；计划结构校验器。
 - **工具自描述 UI**：工具通过 `Tool.ui()` 声明展示文字、icon、位置与激活方式，UI 加载工具后动态渲染；`jam.ui.features` 仅用于覆盖展示字段。
 - **私有能力安全模型**：权限清单 + 白名单 + 审计 + 方法级权限校验，不做进程沙箱。
-- **会话与事件**：`session.start`、`before.model.call`、`after.model.call`、`tool.after`、`session.end`、`logic.decision`、`interaction`、`model_retry`、`model_error`、`model_fallback`、`cache.usage`。
+- **会话与事件**：`session.start`、`before.model.call`、`after.model.call`、`tool.after`、`session.end`、`logic.decision`（含 `intent`/`rules`/`budget`/`plan`/`model`/`loop`/`verify`/`selection`/`context_refresh`/`fact_extraction` 阶段）、`interaction`、`model_retry`、`model_error`、`model_fallback`、`cache.usage`。
 - **双 UI**：零依赖原生 HTML 控制台、JavaFX 桌面控制台，均支持组件查看、对话、能力调用与审计查看；桌面 UI 支持工具执行授权对话框。
 - **可观测性**：Metrics、Tracer、AuditSink 均可替换；审计保留最近记录供 UI 查询。
 
@@ -121,7 +126,7 @@ Jam 是一个用 Java 17 编写的 Agent 开发框架。它把 Agent 拆分为�
 | `jam-components/jam-knowledge` | 知识库：可扩展文档解析、切块、SQLite 存储、混合检索、`knowledge_search`/`knowledge_ingest` 工具 |
 | `jam-components/jam-tool` | `ToolInvoker`、内置工具、`ToolUi` 功能声明、Skill、MCP |
 | `jam-components/jam-agent` | `AgentRuntime`、`AgentDefinition`、`AgentSession`、`SandboxLevel` |
-| `jam-logic` | 逻辑组件、5 个子组件（意图/规则/上下文/循环/打分）、执行预算与验证器 |
+| `jam-logic` | 逻辑组件、8 个子组件（意图/规则/上下文/循环/打分/验证器/事实抽取/逻辑引擎）、执行预算 |
 | `jam-capability/jam-capability-api` | 私有能力 API、权限注解、`AgentControl` 控制面 |
 | `jam-capability/jam-capability-loader` | 能力清单加载、白名单、权限守卫与审计 |
 | `jam-ui/jam-ui-api` | `UiProvider`、`UiContext`、`InteractionHandler` 与 UI DTO |
@@ -263,16 +268,21 @@ jam:
       trace-file: ""              # JSONL 轨迹落盘文件，空为关闭
       tool-result-max-chars: 4000 # 单条工具结果入上下文上限，超出截断并外置到记忆
       tool-stub-threshold: 0      # 工具数超过该值时，超出的以 stub 进前缀，首调时注入完整定义
+      plan-driven: false           # Plan 驱动执行：true 时按步骤顺序执行，false 时 Plan 作路标
+      context-refresh-interval: 0  # 循环内每 N 步重建上下文，0 关闭
+      auto-fact-extraction: false  # 会话结束后自动提取语义事实写入记忆
       capabilities:
         - workspace
   logic:
     enabled: true
     engine: default
-    intent: rule
+    intent: rule                 # rule（关键词匹配）| llm（LLM 语义识别）
     rules: default
-    context: default
-    loop: default
-    scorer: default
+    context: default             # default | knowledge-aware（自动预检索知识库）
+    loop: default                # default | adaptive（断路器+策略提示）
+    scorer: default              # default | llm（LLM 答案评分）
+    verifier: default            # default | fact-consistency（事实一致性验证）
+    fact-extractor: default      # 会话结束后提取记忆事实的实现名
     answer-threshold: 0.5
     max-context-messages: 24
     execution:
@@ -393,11 +403,14 @@ model:
 | `jam.agent.default.sandbox-level` | 沙箱安全级别：`local`（全盘访问）、`workspace`（工作区限制）、`cloud`（无文件访问） |
 | `jam.agent.default.workspace-dir` | 工作区根目录（workspace 模式下限制 shell 的 cwd） |
 | `jam.agent.default.headless-approval-policy` | headless 模式下需要授权的工具策略：`deny`（默认阻止）、`allow`（放行） |
+| `jam.agent.default.plan-driven` | Plan 驱动执行模式：`true` 时按 Plan 步骤顺序执行（think/tool/respond），默认 `false`（Plan 作为提示路标） |
+| `jam.agent.default.context-refresh-interval` | 循环内上下文刷新间隔：每 N 步重建上下文，默认 0（关闭） |
+| `jam.agent.default.auto-fact-extraction` | 会话结束后自动提取语义事实写入记忆，默认 `false` |
 | `jam.agent.default.models` | 额外模型配置：id、provider、name、tags、context-window、priority |
 | `jam.agent.default.routing.mode` | `fixed` 固定默认模型；`auto` 按标签自动选择 |
 | `jam.agent.default.routing.fallback` | auto 无可用模型时回退的模型 id |
 | `jam.agent.default.routing.long-context-threshold` | 触发 `long-context` 加权的估算 token 阈值 |
-| `jam.logic.*` | 逻辑组件开关、引擎与各子组件实现名、打分阈值、上下文窗口 |
+| `jam.logic.*` | 逻辑组件开关、引擎与各子组件实现名（intent/rules/context/loop/scorer/verifier/fact-extractor）、打分阈值、上下文窗口 |
 | `jam.logic.execution.*` | 执行预算：mode（single/auto）、max-actions、max-revisions、候选档位 |
 | `jam.memory.*` | 分层记忆：enabled、scope、resident-budget（常驻块 token 预算）、window |
 | `jam.knowledge.*` | 知识库：enabled（默认关）、dir（启动导入的文档目录）、db-path（SQLite 路径） |
@@ -425,7 +438,7 @@ model:
 | `tool.invoker` | 工具调用与输出执行 |
 | `agent.runtime` / `agent.control` | Agent 循环与控制面 |
 
-其他组件（`config`、`audit`、`metrics`、`tracer`、`plugin-loader`、`tool.registry`、`orchestrator.*`、`capability.*`、`logic.*`、`ui.*`、`logic.answerSelector`、`logic.executionPolicy`）会以 `active` / `disabled` / `skipped` 状态出现在组件清单中。
+其他组件（`config`、`audit`、`metrics`、`tracer`、`plugin-loader`、`tool.registry`、`orchestrator.*`、`capability.*`、`logic.*`、`ui.*`、`logic.answerSelector`、`logic.executionPolicy`、`logic.factExtractor`）会以 `active` / `disabled` / `skipped` 状态出现在组件清单中。
 
 **可选能力开关**：以下能力可通过配置关闭，关闭后对应组件不装配、不出现在工具列表中：
 
@@ -454,14 +467,16 @@ app.components().forEach(component -> {
 
 `jam-logic` 把 Agent 的“思考过程”拆成可替换子组件：
 
-| 子组件 | 默认实现 | 职责 |
-| --- | --- | --- |
-| `IntentClassifier` | `RuleIntentClassifier` | 识别意图（问候、问答、工具任务、记忆写入/查询、总结）并抽取实体 |
-| `TaskRuleEngine` | `DefaultTaskRuleEngine` | 输入校验、工具可用性校验、步数预算 |
-| `ContextManager` | `DefaultContextManager` | 组装系统提示、意图提示、记忆窗口并裁剪上下文 |
-| `LoopController` | `DefaultLoopController` | 根据步数、工具调用、错误与答案分数决定继续或停止 |
-| `AnswerScorer` | `DefaultAnswerScorer` | 基于非空、工具证据、词元重叠、错误信号给答案打分 |
-| `LogicEngine` | `DefaultLogicEngine` | 聚合以上子组件，供 `AgentRuntime` 调用 |
+| 子组件 | 默认实现 | 可选 LLM 增强 | 职责 |
+| --- | --- | --- | --- |
+| `IntentClassifier` | `RuleIntentClassifier`（`rule`） | `LlmIntentClassifier`（`llm`） | 识别意图（问候、问答、工具任务、记忆写入/查询、总结）并抽取实体 |
+| `TaskRuleEngine` | `DefaultTaskRuleEngine` | — | 输入校验、工具可用性校验、步数预算 |
+| `ContextManager` | `DefaultContextManager`（`default`） | `KnowledgeAwareContextManager`（`knowledge-aware`） | 组装系统提示、意图提示、记忆窗口并裁剪上下文；增强版自动预检索知识库 |
+| `LoopController` | `DefaultLoopController`（`default`） | `AdaptiveLoopController`（`adaptive`） | 根据步数、工具调用、错误与答案分数决定继续或停止；增强版含断路器与策略提示 |
+| `AnswerScorer` | `DefaultAnswerScorer`（`default`） | `LlmAnswerScorer`（`llm`） | 基于非空、工具证据、词元重叠、错误信号给答案打分；LLM 版评估相关性/准确性/幻觉/完整性 |
+| `Verifier` | `DefaultVerifier`（`default`） | `FactConsistencyVerifier`（`fact-consistency`） | 规则检查答案标记；增强版用 LLM 检查答案与工具结果的事实一致性 |
+| `FactExtractor` | `LlmFactExtractor`（`default`） | — | 会话结束后用 LLM 自动提取 PREFERENCE/DECISION/CONSTRAINT 事实写入记忆 |
+| `LogicEngine` | `DefaultLogicEngine` | — | 聚合以上子组件，供 `AgentRuntime` 调用 |
 
 思考流程与 `DefaultAgentRuntime` 的集成方式：
 
@@ -470,8 +485,12 @@ app.components().forEach(component -> {
   -> LogicEngine.classify(input)          识别意图与实体
   -> LogicEngine.applyRules(TaskContext)  规则校验，必要时拒绝或收紧步数
   -> LogicEngine.manageContext(...)       构建带意图提示与记忆窗口的消息
-  -> Planner / ChatModel / Tool 循环       调用模型，执行工具
+  -> Planner 生成 Plan
+       -> plan-driven=true: 按 Plan 步骤顺序执行（think/tool/respond）
+       -> plan-driven=false: Plan 注入 system prompt，进入模型循环
+  -> ChatModel / Tool 循环（多 tool_call 并行执行，每 N 步刷新上下文）
   -> LogicEngine.score(ScoreRequest)      对当前答案打分
+  -> Verifier.verify(...)                 验证答案质量与事实一致性
   -> LogicEngine.decide(LoopState)        继续思考或结束
 ```
 
@@ -875,7 +894,7 @@ WORKSPACE 模式的路径逃逸检测覆盖：`../` 相对路径、Windows 盘�
 
 ### SPI 扩展点一览
 
-jam 通过 `@SPI` 注解 + `ExtensionLoader` 实现 Dubbo 风格的扩展机制。`ExtensionLoader` 按以下顺序扫描：`META-INF/jam/internal/` → `META-INF/jam/` → `META-INF/services/`。以下 21 个扩展点全部可替换：
+jam 通过 `@SPI` 注解 + `ExtensionLoader` 实现 Dubbo 风格的扩展机制。`ExtensionLoader` 按以下顺序扫描：`META-INF/jam/internal/` → `META-INF/jam/` → `META-INF/services/`。以下 28 个扩展点全部可替换：
 
 | 扩展点 | 默认实现 | 模块 | 配置项 / 说明 |
 | --- | --- | --- | --- |
@@ -891,12 +910,13 @@ jam 通过 `@SPI` 注解 + `ExtensionLoader` 实现 Dubbo 风格的扩展机制�
 | `Reflector` | `default` | jam-orchestrator | — |
 | `AgentRouter` | `default` | jam-orchestrator | `jam.agent.default.routing.mode` |
 | `LogicEngine` | `default` | jam-logic | `jam.logic.engine`；`jam.logic.enabled: false` 整块跳过 |
-| `IntentClassifier` | `rule` | jam-logic | `jam.logic.intent` |
+| `IntentClassifier` | `rule` | jam-logic | `jam.logic.intent`；可选 `llm`（LLM 语义识别） |
 | `TaskRuleEngine` | `default` | jam-logic | `jam.logic.rules` |
-| `ContextManager` | `default` | jam-logic | `jam.logic.context` |
-| `LoopController` | `default` | jam-logic | `jam.logic.loop` |
-| `AnswerScorer` | `default` | jam-logic | `jam.logic.scorer` |
-| `Verifier` | `default` | jam-logic | — |
+| `ContextManager` | `default` | jam-logic | `jam.logic.context`；可选 `knowledge-aware`（知识预检索） |
+| `LoopController` | `default` | jam-logic | `jam.logic.loop`；可选 `adaptive`（断路器+策略提示） |
+| `AnswerScorer` | `default` | jam-logic | `jam.logic.scorer`；可选 `llm`（LLM 评分） |
+| `Verifier` | `default` | jam-logic | `jam.logic.verifier`；可选 `fact-consistency`（事实一致性验证） |
+| `FactExtractor` | `default` | jam-logic | `jam.logic.fact-extractor`；`configure(Map)` 注入 chatModel |
 | `AnswerSelector` | `vote` | jam-logic | SPI 自动发现 |
 | `ExecutionPolicy` | `default` | jam-logic | SPI 自动发现，`configure(Map)` 接收执行参数 |
 | `UiProvider` | 无 | jam-ui-api | `jam.ui.type` |
@@ -944,7 +964,7 @@ public class MyProvider implements ToolProvider {
 }
 ```
 
-组件 map 在装配时填充，当前包含的 key：`memoryStore`、`contextAssembler`、`config`、`toolInvoker`、`eventBus`、`definition`、`planner`、`actionExecutor`、`reflector`、`router`、`models`、`modelProfiles`、`verifier`、`answerSelector`、`executionPolicy`、`logicEngine`。
+组件 map 在装配时填充，当前包含的 key：`memoryStore`、`contextAssembler`、`config`、`chatModel`、`modelOptions`、`knowledgeStore`、`toolInvoker`、`eventBus`、`definition`、`planner`、`actionExecutor`、`reflector`、`router`、`models`、`modelProfiles`、`verifier`、`answerSelector`、`executionPolicy`、`logicEngine`、`factExtractor`。
 
 ### AgentRuntime 与 ToolInvoker 的替换
 
@@ -954,11 +974,11 @@ public class MyProvider implements ToolProvider {
 2. 注册到 `META-INF/jam/io.jam.agent.AgentRuntime`（或 `io.jam.tool.ToolInvoker`）。
 3. 在配置中指定名称，或覆盖默认实现名。
 
-`DefaultAgentRuntime.configure(Map)` 从组件 map 取 14 个组件 + 4 个配置标量（`longContextThreshold`、`fallbackModel`、`memoryScope`、`residentBudget`），自定义实现可以按需取用。
+`DefaultAgentRuntime.configure(Map)` 从组件 map 取 16 个组件 + 4 个配置标量（`longContextThreshold`、`fallbackModel`、`memoryScope`、`residentBudget`），自定义实现可以按需取用。
 
 ### 替换逻辑子组件
 
-逻辑引擎的五个子组件全部走 SPI，可以单独替换：
+逻辑引擎的子组件全部走 SPI，可以单独替换：
 
 ```yaml
 jam:
@@ -968,6 +988,8 @@ jam:
     context: my-context-manager
     loop: my-loop-controller
     scorer: my-answer-scorer
+    verifier: my-verifier
+    fact-extractor: my-fact-extractor
 ```
 
 也可以通过 `jam.logic.enabled: false` 整块关闭逻辑引擎。
@@ -982,13 +1004,15 @@ jam:
 JamBootstrap.start(config)
   -> ConfigValidator 校验配置
   -> ComponentAssembler 装配内核与组件
-       -> 构建 component map（内存、上下文、配置）
+       -> 构建 component map（内存、上下文、配置、chatModel、modelOptions、knowledgeStore）
        -> SPI 自动发现 ToolProvider，configure() 注入依赖
        -> SPI 加载 ToolInvoker，setToolProviders / setAllowedTools
        -> SPI 加载 Planner / ActionExecutor / Reflector / Router / Verifier
        -> SPI 加载 AnswerSelector / ExecutionPolicy
        -> SPI 加载 AgentRuntime，configure(Map) 批量注入全部依赖
        -> 条件装配：知识库 / 逻辑引擎 / 能力子系统 / 目录技能 / MCP / 轨迹 / UI
+       -> 逻辑引擎装配：SPI 加载各子组件 + FactExtractor，configure() 注入 chatModel
+       -> runtime.configure() 二次注入 logicEngine / factExtractor
        -> 注册 ComponentInventory
        -> 加载插件与私有能力
        -> 校验必需组件
@@ -1000,10 +1024,15 @@ app.chat(sessionId, input[, activeFeatures])
   -> 按 activeFeatures 计算本轮 allowedTools
        -> 未激活的 ToolUi.triggered 工具从模型可见工具中移除
   -> 意图识别 / 规则校验 / 上下文构建（基于本轮可用工具）
-  -> Planner -> ChatModel -> Tool 循环
-  -> 打分 -> 循环决策
+  -> Planner 生成 Plan
+       -> plan-driven=true 时：按 Plan 步骤顺序执行（think/tool/respond）
+       -> plan-driven=false 时：Plan 注入 system prompt，进入模型循环
+  -> 模型循环：ChatModel -> Tool（并行执行多 tool_call）
+       -> 每 context-refresh-interval 步重建上下文
+  -> 打分 -> 验证 -> 循环决策
   -> 持久化记忆
   -> session.end
+  -> auto-fact-extraction=true 时：提取语义事实写入 MemoryStore
 ```
 
 ## 测试
@@ -1024,12 +1053,12 @@ mvn -pl jam-logic,jam-ui/jam-ui-html,jam-examples/jam-example-cli -am test
 - `jam-common`：SPI 扩展加载。
 - `jam-protocol`：JSON 序列化。
 - `jam-capability-loader`：能力加载、白名单、权限守卫。
-- `jam-logic`：意图识别、规则、上下文裁剪、打分、循环控制、执行预算档位、投票选择、验证器。
+- `jam-logic`：意图识别、规则、上下文裁剪、打分、循环控制、执行预算档位、投票选择、验证器、LlmFactExtractor（JSON 解析、降级、空值过滤、代码块剥离）。
 - `jam-ui-html`：HTTP 端点（state / chat / knowledge import / index）、功能清单与激活参数透传。
 - `jam-orchestrator`：多模型装配、`fixed`/`auto` 路由与标签评分、计划校验器。
-- `jam-bootstrap`：从工具声明派生 UI 功能、配置覆盖、未激活隐藏工具、YAML 多 MCP Server 装配限定名路由冒烟、全接口装配零强转型（AgentRuntime/ToolInvoker 走 SPI + configure）、可选能力条件装配（知识库/逻辑引擎/能力子系统/目录技能）、AnswerSelector/ExecutionPolicy SPI 化。
+- `jam-bootstrap`：从工具声明派生 UI 功能、配置覆盖、未激活隐藏工具、YAML 多 MCP Server 装配限定名路由冒烟、全接口装配零强转型（AgentRuntime/ToolInvoker 走 SPI + configure）、可选能力条件装配（知识库/逻辑引擎/能力子系统/目录技能）、AnswerSelector/ExecutionPolicy SPI 化、FactExtractor SPI 化与 configure 注入。
 - `jam-tool`：web_search 结果解析（JSON + Bing HTML）、maxResults、缺失参数处理、工具 UI 声明、ShellTool 命令执行与 allowlist、六段描述冲突、严格参数校验与默认值、字段级纠错建议、三档权限矩阵、非只读工具幂等声明、同键调用去重、MCP 客户端协议（discover 优先与旧握手回退、`_meta` 身份与路由头、版本协商、业务错误映射）、双 Server 同名冲突限定名路由（裸名拒绝带候选、转发恒用裸名、权限档位保留）、MCP 清单 TTL 缓存（新鲜期不触上游、过期懒刷新、失败回落旧清单与重试退避、private 不复用、默认 TTL 兜底、过期后 Invoker 重建索引）、出口令牌清扫（调用结果/清单/协议错误 0 命中与命中计数）、SKILL.md 目录技能（严格/宽松双模式解析、两级发现、渐进披露三工具条件注册、四道闸、安装器与 zip-slip 防护）、YAML 技能加载失败隔离与校验降级、ToolProvider/ToolInvoker SPI 化与接口注入。
-- `jam-agent`：工具执行授权（approve/deny）、headless 模式（deny/allow）、沙箱级别过滤（CLOUD 隐藏 shell、LOCAL 保留 shell）、WORKSPACE 路径逃逸检测（`../`、Windows 绝对路径、深层遍历、工作区内路径放行）、会话工具权限上限默认只读与显式授权跨轮保持、停滞检测（重复结果退出/不同结果不误判）、脏参数回喂、模型重试（瞬时重试/永久不重试/耗尽可控退出）、失败降级与预算闸门、全局时间预算、长结果外置与召回指针、stub 延迟加载、JSONL 轨迹落盘、会话用量账本。
+- `jam-agent`：工具执行授权（approve/deny）、headless 模式（deny/allow）、沙箱级别过滤（CLOUD 隐藏 shell、LOCAL 保留 shell）、WORKSPACE 路径逃逸检测（`../`、Windows 绝对路径、深层遍历、工作区内路径放行）、会话工具权限上限默认只读与显式授权跨轮保持、停滞检测（重复结果退出/不同结果不误判）、脏参数回喂、模型重试（瞬时重试/永久不重试/耗尽可控退出）、失败降级与预算闸门、全局时间预算、长结果外置与召回指针、stub 延迟加载、JSONL 轨迹落盘、会话用量账本、**工具并行执行**（多 tool_call 并行、结果顺序保持、单工具直接执行、部分失败容错、需审批工具并行）、**Plan 驱动执行**（单步 respond、多步 think/tool/respond、思考步骤系统消息、工具步骤执行、模型错误可控退出）、**循环内上下文刷新**（间隔触发、关闭时不触发）、**自动事实抽取**（会话结束后提取事实写入记忆）。
 - `jam-llm`：用量归一（缓存读取与新输入拆分，兼容 OpenAI 与 DeepSeek 两种报文字段）。
 - `jam-memory`：事实写入/取代/重新激活、TTL 过期、搜索、常驻块渲染、规则分类器。
 - `jam-memory-sqlite`：SQLite 持久化存储、scope 隔离、重启重建索引、三路融合评分。
@@ -1047,7 +1076,7 @@ jam/
 ├── jam-protocol/               # 序列化与传输
 ├── jam-proxy/                  # 代理与拦截器
 ├── jam-orchestrator/           # 规划、执行、反思、路由
-├── jam-logic/                  # 逻辑组件与子组件
+├── jam-logic/                  # 逻辑组件与子组件（含 LLM 增强：LlmIntentClassifier/LlmAnswerScorer/FactConsistencyVerifier/AdaptiveLoopController/FactExtractor）
 ├── jam-components/
 │   ├── jam-llm/                # Mock / OpenAI 兼容模型
 │   ├── jam-memory/             # 记忆接口与上下文（纯接口，零外部依赖）
@@ -1072,7 +1101,7 @@ jam/
 - `web_search` 默认使用 Bing HTML 搜索，依赖 HTML 页面结构解析；Bing 页面结构变更可能影响结果解析。可通过 `jam.web-search.endpoint` 指向 JSON API 替代。
 - 私有能力为进程内权限隔离，不提供沙箱或资源隔离。
 - `shell` 工具以宿主进程权限执行命令，每次执行需用户确认授权；`LOCAL` 模式下无路径限制，`WORKSPACE` 模式限制在工作区目录内，`CLOUD` 模式下工具不可见。
-- 分层记忆的语义事实抽取为 Agent 主动写入（通过 `memory_write` 工具），框架未自动从对话中提取事实。
+- 分层记忆的语义事实抽取默认依赖 Agent 主动写入（通过 `memory_write` 工具）；启用 `auto-fact-extraction: true` 后框架自动用 LLM 从对话中提取事实。LLM 增强组件（`LlmIntentClassifier`、`LlmAnswerScorer`、`FactConsistencyVerifier`、`LlmFactExtractor`）在无 ChatModel 或调用失败时自动降级到规则实现。
 - UI 面向单机管理场景，未内置鉴权与多租户。
 - 工具参数校验覆盖常用 JSON Schema 子集，不支持完整 2020-12 关键字；`idempotencyKey` 去重缓存在进程内存中，重启后不保留。
 - 会话工具权限上限默认 `read`，需要写入或不可逆操作时须显式配置 `tool-permission`，或在单个 `AgentRequest` 中提升。

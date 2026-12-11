@@ -14,7 +14,7 @@ jam:
         temperature: 0.2
         max-tokens: 4096
         base-url: https://xxxx.com/api/v1
-        api-key: xxxxx
+        api-key: xxx
         tags:
           - fast
           - cheap
@@ -28,8 +28,8 @@ jam:
           name: deepseek-v4
           temperature: 0.1
           max-tokens: 8192
-          base-url: https://xxxxx.com/api/v1
-          api-key: xxxxxxx
+          base-url: https://xxxx.com/api/v1
+          api-key: xxxx
           tags:
             - reasoning
             - strong
@@ -70,16 +70,24 @@ jam:
       workspace-dir: ${user.dir}
       # Headless approval policy: deny (default), allow (for CI/automation)
       headless-approval-policy: deny
+      # Plan-driven execution: iterate over Plan steps sequentially (true) or use plan as prompt hint (false)
+      plan-driven: false
+      # Context refresh: rebuild context every N steps (0 disables)
+      context-refresh-interval: 3
+      # Auto fact extraction: extract semantic facts after each conversation
+      auto-fact-extraction: true
       capabilities:
         - workspace
   logic:
     enabled: true
     engine: default
-    intent: rule
+    intent: llm               # LLM 语义意图识别（替换 rule 关键词匹配）
     rules: default
-    context: default
-    loop: default
-    scorer: default
+    context: knowledge-aware  # 上下文构建时自动预检索知识库
+    loop: adaptive             # 自适应循环控制（含断路器和策略调整）
+    scorer: llm               # LLM 答案评分（替换关键词重叠打分）
+    verifier: fact-consistency # 事实一致性验证（检查答案与工具结果一致性）
+    fact-extractor: default   # 会话结束后自动提取记忆事实
     answer-threshold: 0.5
     max-context-messages: 24
     execution:

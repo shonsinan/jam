@@ -40,6 +40,7 @@ import io.jam.logic.execution.DefaultExecutionPolicy;
 import io.jam.logic.execution.ExecutionPolicy;
 import io.jam.logic.intent.IntentClassifier;
 import io.jam.logic.loop.LoopController;
+import io.jam.logic.memory.FactExtractor;
 import io.jam.logic.rule.TaskRuleEngine;
 import io.jam.logic.score.AnswerScorer;
 import io.jam.logic.verify.Verifier;
@@ -135,6 +136,8 @@ public class ComponentAssembler {
         components.put("memoryStore", memoryStore);
         components.put("contextAssembler", contextAssembler);
         components.put("config", config);
+        components.put("chatModel", chatModel);
+        components.put("modelOptions", options);
 
         // --- Tool providers: SPI-discovered + config-driven ---
         ToolRegistry toolRegistry = new ToolRegistry();
@@ -154,6 +157,9 @@ public class ComponentAssembler {
             toolRegistry.addProvider(mcpProvider);
         }
         KnowledgeComponents knowledge = assembleKnowledge(config, toolRegistry, inventory);
+        if (knowledge != null) {
+            components.put("knowledgeStore", knowledge.store());
+        }
         inventory.register(ComponentInfo.active("tool.registry", "Tool Registry", "tool",
                 ToolRegistry.class.getSimpleName(), toolRegistry, false, "builtin", "skill", "mcp"));
 
@@ -175,7 +181,9 @@ public class ComponentAssembler {
         Reflector reflector = select(Reflector.class, null);
         inventory.register(ComponentInfo.active("orchestrator.reflector", "Reflector", "orchestrator",
                 Reflector.class.getSimpleName(), reflector, true, "reflect"));
-        Verifier verifier = select(Verifier.class, null);
+        Verifier verifier = select(Verifier.class,
+                config.logic != null ? config.logic.verifier : null);
+        configureIfSupported(verifier, components);
         inventory.register(ComponentInfo.active("logic.verifier", "Answer Verifier", "logic",
                 Verifier.class.getSimpleName(), verifier, true, "verify", "evidence"));
         boolean autoRouting = agentConfig.routing != null
@@ -256,7 +264,11 @@ public class ComponentAssembler {
                 DefaultAgentControl.class.getSimpleName(), control, true, "sub-agent", "memory",
                 "tools", "events"));
 
-        LogicEngine logicEngine = assembleLogic(config, inventory);
+        // Inject chat model and knowledge store into the component map so that
+        // LLM-based and knowledge-aware logic sub-components can use them via configure().
+        // (chatModel, modelOptions, knowledgeStore are already in the components map)
+
+        LogicEngine logicEngine = assembleLogic(config, inventory, components);
         if (logicEngine != null) {
             components.put("logicEngine", logicEngine);
             runtime.configure(components);
@@ -320,7 +332,8 @@ public class ComponentAssembler {
         return application;
     }
 
-    private LogicEngine assembleLogic(JamConfig config, ComponentInventory inventory) {
+    private LogicEngine assembleLogic(JamConfig config, ComponentInventory inventory,
+                                       Map<String, Object> components) {
         if (!config.logic.enabled) {
             inventory.register(new ComponentInfo("logic.engine", "Logic Engine", "logic",
                     LogicEngine.class.getSimpleName(), "", false, "disabled",
@@ -339,6 +352,18 @@ public class ComponentAssembler {
         ContextManager contextManager = select(ContextManager.class, config.logic.context);
         LoopController loopController = select(LoopController.class, config.logic.loop);
         AnswerScorer answerScorer = select(AnswerScorer.class, config.logic.scorer);
+
+        // Inject dependencies into sub-components that support configure(Map)
+        configureIfSupported(intentClassifier, components);
+        configureIfSupported(contextManager, components);
+        configureIfSupported(answerScorer, components);
+        configureIfSupported(loopController, components);
+
+        // Fact extractor: loads via SPI so the runtime can auto-extract facts after each session
+        FactExtractor factExtractor = select(FactExtractor.class,
+                config.logic.factExtractor == null ? "default" : config.logic.factExtractor);
+        configureIfSupported(factExtractor, components);
+        components.put("factExtractor", factExtractor);
 
         if (engine instanceof io.jam.logic.DefaultLogicEngine defaultEngine) {
             defaultEngine.setThreshold(config.logic.answerThreshold);
@@ -367,7 +392,24 @@ public class ComponentAssembler {
                 "step-budget"));
         inventory.register(ComponentInfo.active("logic.scorer", "Answer Scorer", "logic",
                 AnswerScorer.class.getSimpleName(), answerScorer, false, "overlap", "tool-evidence"));
+        inventory.register(ComponentInfo.active("logic.factExtractor", "Fact Extractor", "logic",
+                FactExtractor.class.getSimpleName(), factExtractor, false, "auto-extraction"));
         return engine;
+    }
+
+    /** Calls configure(Map) via reflection if the object has such a method. */
+    private void configureIfSupported(Object obj, Map<String, Object> components) {
+        if (obj == null) {
+            return;
+        }
+        try {
+            java.lang.reflect.Method method = obj.getClass().getMethod("configure", Map.class);
+            method.invoke(obj, components);
+        } catch (NoSuchMethodException ignored) {
+            // Not all sub-components need configure()
+        } catch (Exception e) {
+            LOG.warn("Failed to configure {}: {}", obj.getClass().getSimpleName(), e.toString());
+        }
     }
 
     private void startUi(JamConfig config, JamApplication application, ComponentInventory inventory,
@@ -539,7 +581,10 @@ public class ComponentAssembler {
                 .setToolResultMaxChars(source.toolResultMaxChars)
                 .setToolStubThreshold(source.toolStubThreshold)
                 .setHeadlessApprovalPolicy(source.headlessApprovalPolicy)
-                .setSandboxLevel(SandboxLevel.parse(source.sandboxLevel));
+                .setSandboxLevel(SandboxLevel.parse(source.sandboxLevel))
+                .setPlanDriven(source.planDriven)
+                .setContextRefreshInterval(source.contextRefreshInterval)
+                .setAutoFactExtraction(source.autoFactExtraction);
         if (source.workspaceDir != null && !source.workspaceDir.isBlank()) {
             def.setWorkspaceDir(source.workspaceDir);
         }

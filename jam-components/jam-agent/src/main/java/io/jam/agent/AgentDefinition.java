@@ -53,6 +53,12 @@ public class AgentDefinition {
     private SandboxLevel sandboxLevel = SandboxLevel.WORKSPACE;
     /** Workspace root directory for WORKSPACE mode. Defaults to the JVM working directory. */
     private String workspaceDir = System.getProperty("user.dir");
+    /** When true, the runtime iterates over Plan steps sequentially. */
+    private boolean planDriven = false;
+    /** Context refresh interval: rebuild context every N steps (0 disables). */
+    private int contextRefreshInterval = 0;
+    /** When true, extract semantic facts from each completed conversation. */
+    private boolean autoFactExtraction = false;
 
     public String getName() {
         return name;
@@ -178,6 +184,33 @@ public class AgentDefinition {
     public AgentDefinition setWorkspaceDir(String dir) {
         this.workspaceDir = dir == null || dir.isBlank()
                 ? System.getProperty("user.dir") : dir;
+        return this;
+    }
+
+    public boolean isPlanDriven() {
+        return planDriven;
+    }
+
+    public AgentDefinition setPlanDriven(boolean planDriven) {
+        this.planDriven = planDriven;
+        return this;
+    }
+
+    public int getContextRefreshInterval() {
+        return contextRefreshInterval;
+    }
+
+    public AgentDefinition setContextRefreshInterval(int interval) {
+        this.contextRefreshInterval = Math.max(0, interval);
+        return this;
+    }
+
+    public boolean isAutoFactExtraction() {
+        return autoFactExtraction;
+    }
+
+    public AgentDefinition setAutoFactExtraction(boolean enabled) {
+        this.autoFactExtraction = enabled;
         return this;
     }
 }

@@ -41,5 +41,11 @@ public class AgentDefinitionConfig {
     public String sandboxLevel = "workspace";
     /** Workspace root directory for workspace sandbox mode. Defaults to JVM working dir. */
     public String workspaceDir = "";
+    /** When true, the runtime iterates over Plan steps sequentially instead of purely relying on model function calling. */
+    public boolean planDriven = false;
+    /** Context refresh interval: rebuild context every N steps (0 disables). */
+    public int contextRefreshInterval = 0;
+    /** When true, extract semantic facts from each completed conversation. */
+    public boolean autoFactExtraction = false;
     public List<String> capabilities = new ArrayList<>();
 }

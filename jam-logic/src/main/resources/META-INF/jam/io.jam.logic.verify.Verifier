@@ -1,1 +1,2 @@
 default=io.jam.logic.verify.DefaultVerifier
+fact-consistency=io.jam.logic.verify.FactConsistencyVerifier

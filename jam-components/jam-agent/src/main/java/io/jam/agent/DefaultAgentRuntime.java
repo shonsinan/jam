@@ -18,6 +18,7 @@ import io.jam.logic.LogicEngine;
 import io.jam.logic.execution.AnswerSelector;
 import io.jam.logic.execution.ExecutionBudget;
 import io.jam.logic.execution.ExecutionPolicy;
+import io.jam.logic.memory.FactExtractor;
 import io.jam.logic.verify.VerificationReport;
 import io.jam.logic.verify.VerificationRequest;
 import io.jam.logic.verify.Verifier;
@@ -33,8 +34,10 @@ import io.jam.logic.score.ScoreRequest;
 import io.jam.logic.score.ScoreResult;
 import io.jam.memory.BuildContext;
 import io.jam.memory.ContextAssembler;
+import io.jam.memory.FactKind;
 import io.jam.memory.MemoryRecord;
 import io.jam.memory.MemoryStore;
+import io.jam.memory.SemanticFact;
 import io.jam.orchestrator.execute.ActionExecutor;
 import io.jam.orchestrator.execute.ActionResult;
 import io.jam.orchestrator.execute.ExecutionContext;
@@ -68,6 +71,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Default agent loop: assemble context, plan, call the model, execute tool steps, reflect and
@@ -104,8 +110,10 @@ public class DefaultAgentRuntime implements AgentRuntime {
     private ExecutionPolicy executionPolicy;
     private AnswerSelector answerSelector;
     private Verifier verifier;
+    private FactExtractor factExtractor;
     private String memoryScope = "default";
     private int residentBudget = 600;
+    private final ExecutorService toolExecutor = Executors.newCachedThreadPool();
 
     public AgentDefinition getDefinition() {
         return definition;
@@ -180,6 +188,10 @@ public class DefaultAgentRuntime implements AgentRuntime {
         this.verifier = verifier;
     }
 
+    public void setFactExtractor(FactExtractor factExtractor) {
+        this.factExtractor = factExtractor;
+    }
+
     public void setMemoryScope(String memoryScope) {
         this.memoryScope = memoryScope == null || memoryScope.isBlank() ? "default" : memoryScope;
     }
@@ -215,6 +227,7 @@ public class DefaultAgentRuntime implements AgentRuntime {
         }
         setLogicEngine(getOr(components, "logicEngine", LogicEngine.class, null));
         setVerifier(getOr(components, "verifier", Verifier.class, null));
+        setFactExtractor(getOr(components, "factExtractor", FactExtractor.class, null));
         Object selector = components.get("answerSelector");
         if (selector instanceof AnswerSelector as) {
             setAnswerSelector(as);
@@ -385,6 +398,15 @@ public class DefaultAgentRuntime implements AgentRuntime {
             plan = new Plan(request.input(),
                     List.of(new PlanStep(0, "respond", request.input(), Map.of())));
         }
+
+        // --- Plan-driven execution mode ---
+        // When enabled, iterate over Plan steps sequentially: "think" steps call the model
+        // for intermediate reasoning, "tool" steps call the model with tool specs and execute
+        // any returned tool calls, "respond" steps produce the final answer.
+        // When disabled (default), the plan is appended to the system prompt as a roadmap
+        // and the model loop drives execution via function calling.
+        // (The call is deferred to after routing and specs setup below.)
+
         appendPlan(messages, plan);
 
         int estimatedTokens = estimateTokens(messages);
@@ -432,6 +454,14 @@ public class DefaultAgentRuntime implements AgentRuntime {
         long runStartNanos = System.nanoTime();
         // Per-session usage ledger: cache hit rate and weighted cost are accountable (ch05)
         SessionUsageLedger usageLedger = new SessionUsageLedger();
+
+        // Plan-driven execution: when enabled, skip the model loop and execute Plan steps directly
+        if (definition.isPlanDriven()) {
+            return executePlanDriven(session, request, plan, messages, descriptors, specs, model,
+                    modelOptions, intent, effectiveScope, sandboxAttrs, toolPermission,
+                    usageLedger, runStartNanos, totalTimeoutSeconds);
+        }
+
         while (steps < maxSteps) {
             if (totalTimeoutSeconds > 0
                     && (System.nanoTime() - runStartNanos) / 1_000_000_000L >= totalTimeoutSeconds) {
@@ -444,6 +474,40 @@ public class DefaultAgentRuntime implements AgentRuntime {
                 break;
             }
             steps++;
+
+            // Context refresh: every N steps, rebuild context with updated memory so the model
+            // sees fresh information discovered during the loop (e.g., tool results externalized
+            // to memory, facts written by memory_write). 0 disables.
+            int refreshInterval = definition.getContextRefreshInterval();
+            if (refreshInterval > 0 && steps > 1 && steps % refreshInterval == 0
+                    && logicEngine != null && memoryStore != null) {
+                LOG.info("context refresh at step {} (interval={}). sessionId={}",
+                        steps, refreshInterval, session.getId());
+                List<MemoryRecord> refreshedMemories = memoryStore.load(session.getId(), 20);
+                String refreshedResident = memoryStore.renderResident(effectiveScope, residentBudget);
+                ManagedContext refreshed = logicEngine.manageContext(new ContextRequest(
+                        intent, definition.getSystemPrompt(), refreshedMemories,
+                        request.input(), 0, refreshedResident));
+                // Preserve tool results from the current loop by appending them after the refreshed base.
+                List<Message> refreshedMessages = new ArrayList<>(refreshed.messages());
+                // Keep recent tool interaction messages that were added during the loop
+                int currentSize = messages.size();
+                // Find the boundary: after the initial user input in the refreshed context
+                int baseSize = refreshedMessages.size();
+                // Append any messages beyond what the refreshed context already covers
+                if (currentSize > baseSize) {
+                    // The refreshed context already has system+memory+user; append loop messages
+                    // (assistant+tool pairs) from the original that came after the initial setup
+                    int startIdx = Math.max(0, findLastUserIndex(messages) + 1);
+                    for (int mi = startIdx; mi < currentSize; mi++) {
+                        refreshedMessages.add(messages.get(mi));
+                    }
+                }
+                messages = refreshedMessages;
+                publish(TOPIC_LOGIC_DECISION, session.getId(), Map.of(
+                        "stage", "context_refresh", "step", steps));
+            }
+
             publish(TOPIC_BEFORE_MODEL_CALL, session.getId(), Map.of("step", steps));
             ChatResponse response = callModelWithRetry(model, ChatRequest.builder()
                     .messages(messages)
@@ -486,11 +550,16 @@ public class DefaultAgentRuntime implements AgentRuntime {
             if (response.hasToolCalls()) {
                 messages.add(Message.assistant(response.content(), response.toolCalls()));
                 List<String> stepResults = new ArrayList<>();
+
+                // --- Phase 1: preprocess all tool calls (parse, validate, approve, stub) ---
+                // Tools that pass all checks are collected for parallel execution.
+                // Tools that fail are handled inline (error messages added to messages).
+                record ReadyCall(ToolCall call, Map<String, Object> arguments, Map<String, Object> params) {}
+                List<ReadyCall> readyCalls = new ArrayList<>();
+
                 for (ToolCall call : response.toolCalls()) {
                     ParsedArguments parsed = parseArguments(call.arguments());
                     if (parsed.error() != null) {
-                        // Dirty response: malformed JSON arguments. Feed the parse error back
-                        // as a tool execution error so the model can fix the arguments itself.
                         String content = "ERROR: 工具参数不是合法 JSON: " + parsed.error();
                         LOG.warn("malformed tool arguments, feeding back to model. tool={} sessionId={} error={}",
                                 call.name(), session.getId(), parsed.error());
@@ -521,9 +590,6 @@ public class DefaultAgentRuntime implements AgentRuntime {
                         continue;
                     }
 
-                    // Lazy-loaded stub (ch05): its full schema was withheld from the prefix.
-                    // On first call, inject the schema into the history tail and ask the model
-                    // to re-call — the prefix bytes stay intact, only the tail grows.
                     if (stubbedTools.contains(call.name()) && loadedStubTools.add(call.name())) {
                         String schema = descriptors.stream()
                                 .filter(d -> d.name().equals(call.name()))
@@ -549,7 +615,6 @@ public class DefaultAgentRuntime implements AgentRuntime {
                     boolean needsApproval = requiresApproval(call.name());
                     if (needsApproval) {
                         if (handler == null) {
-                            // Headless mode: no UI to confirm. Check the configured policy.
                             String policy = definition.getHeadlessApprovalPolicy();
                             if ("allow".equalsIgnoreCase(policy)) {
                                 LOG.info("tool requires approval but no handler available (headless mode), " +
@@ -599,20 +664,55 @@ public class DefaultAgentRuntime implements AgentRuntime {
                                 call.name(), session.getId());
                     }
 
+                    readyCalls.add(new ReadyCall(call, arguments, params));
+                }
+
+                // --- Phase 2: execute ready tool calls in parallel ---
+                if (readyCalls.size() == 1) {
+                    // Single tool: execute directly, no thread overhead
+                    ReadyCall rc = readyCalls.get(0);
                     ActionResult action = actionExecutor.execute(
-                            new PlanStep(steps, "tool", call.name(), params),
+                            new PlanStep(steps, "tool", rc.call.name(), rc.params),
                             new ExecutionContext(session.getId(), messages, descriptors, toolInvoker, model,
                                     effectiveScope, sandboxAttrs, toolPermission));
-                    LOG.debug("tool executed name={} sessionId={} effectiveScope={} success={}",
-                            call.name(), session.getId(), effectiveScope, action.success());
-                    String content = action.success() ? action.output() : "ERROR: " + action.output();
-                    content = externalizeLongResult(session.getId(), call.name(), content);
+                    collectToolResult(rc.call, action, stepResults, messages, session.getId());
                     toolUsed = true;
                     hadError = hadError || !action.success();
-                    stepResults.add(call.name() + "\n" + content);
-                    messages.add(Message.tool(call.id(), call.name(), content));
-                    publish(TOPIC_TOOL_AFTER, session.getId(), Map.of("tool", call.name(), "result", content));
-                    answer = content;
+                    answer = action.success() ? action.output() : "ERROR: " + action.output();
+                } else if (readyCalls.size() > 1) {
+                    LOG.info("executing {} tool calls in parallel. sessionId={} step={}",
+                            readyCalls.size(), session.getId(), steps);
+                    List<CompletableFuture<ActionResult>> futures = new ArrayList<>();
+                    for (ReadyCall rc : readyCalls) {
+                        final PlanStep planStep = new PlanStep(steps, "tool", rc.call.name(), rc.params);
+                        final ExecutionContext ctx = new ExecutionContext(
+                                session.getId(), messages, descriptors, toolInvoker, model,
+                                effectiveScope, sandboxAttrs, toolPermission);
+                        futures.add(CompletableFuture.supplyAsync(
+                                () -> actionExecutor.execute(planStep, ctx), toolExecutor));
+                    }
+                    // Wait for all and collect results in original order
+                    for (int i = 0; i < readyCalls.size(); i++) {
+                        try {
+                            ActionResult action = futures.get(i).join();
+                            collectToolResult(readyCalls.get(i).call, action, stepResults, messages, session.getId());
+                            toolUsed = true;
+                            hadError = hadError || !action.success();
+                            answer = action.success() ? action.output() : "ERROR: " + action.output();
+                        } catch (Exception e) {
+                            ToolCall call = readyCalls.get(i).call;
+                            LOG.error("parallel tool execution failed. tool={} sessionId={}",
+                                    call.name(), session.getId(), e);
+                            String content = "ERROR: 工具执行异常: " + e.getMessage();
+                            stepResults.add(call.name() + "\n" + content);
+                            messages.add(Message.tool(call.id(), call.name(), content));
+                            publish(TOPIC_TOOL_AFTER, session.getId(),
+                                    Map.of("tool", call.name(), "result", content));
+                            toolUsed = true;
+                            hadError = true;
+                            answer = content;
+                        }
+                    }
                 }
 
                 // Stall detection (no_progress exit): if the last stallLimit steps produced
@@ -709,6 +809,234 @@ public class DefaultAgentRuntime implements AgentRuntime {
         LOG.info("session usage summary sessionId={} {}", session.getId(), usageLedger.snapshot());
         persist(session, request.input(), answer);
         publish(TOPIC_SESSION_END, session.getId(), answer);
+
+        // Auto fact extraction: after session end, extract semantic facts from the conversation
+        // and write them to the memory store so they persist across sessions.
+        if (definition.isAutoFactExtraction() && factExtractor != null && memoryStore != null
+                && answer != null && !answer.isBlank()) {
+            try {
+                List<SemanticFact> facts = factExtractor.extract(
+                        session.getId(), effectiveScope, request.input(), answer);
+                if (!facts.isEmpty()) {
+                    int written = 0;
+                    for (SemanticFact fact : facts) {
+                        memoryStore.writeFact(fact);
+                        written++;
+                    }
+                    LOG.info("auto fact extraction: {} facts written to memory. sessionId={}",
+                            written, session.getId());
+                    publish(TOPIC_LOGIC_DECISION, session.getId(), Map.of(
+                            "stage", "fact_extraction", "factsWritten", written));
+                }
+            } catch (Exception e) {
+                LOG.warn("auto fact extraction failed. sessionId={}", session.getId(), e);
+            }
+        }
+
+        return new AgentResponse(session.getId(), answer, messages, steps, finishReason);
+    }
+
+    /**
+     * Plan-driven execution: iterates over Plan steps sequentially instead of relying solely
+     * on the model's function calling. Each step type is handled differently:
+     * <ul>
+     *   <li>"think" — calls the model for intermediate reasoning, appends result to context</li>
+     *   <li>"tool" — calls the model with tool specs, executes returned tool calls, appends results</li>
+     *   <li>"respond" — calls the model for the final answer</li>
+     * </ul>
+     * This mode gives the Plan real control over execution flow, not just serving as a prompt hint.
+     */
+    @SuppressWarnings("unchecked")
+    private AgentResponse executePlanDriven(
+            AgentSession session, AgentRequest request, Plan plan, List<Message> messages,
+            List<ToolDescriptor> descriptors, List<ToolSpec> specs, ChatModel model,
+            ModelOptions modelOptions, Intent intent, String effectiveScope,
+            Map<String, Object> sandboxAttrs, ToolPermission toolPermission,
+            SessionUsageLedger usageLedger, long runStartNanos, long totalTimeoutSeconds) {
+
+        int steps = 0;
+        String answer = null;
+        String finishReason = "stop";
+        boolean toolUsed = false;
+        boolean hadError = false;
+
+        for (PlanStep planStep : plan.steps()) {
+            // Global time budget check
+            if (totalTimeoutSeconds > 0
+                    && (System.nanoTime() - runStartNanos) / 1_000_000_000L >= totalTimeoutSeconds) {
+                answer = answer == null ? "已达到全局时间预算，未得到最终回复" : answer;
+                finishReason = "timeout_budget";
+                break;
+            }
+            steps++;
+            publish(TOPIC_BEFORE_MODEL_CALL, session.getId(), Map.of("step", steps, "planStep", planStep.type()));
+            LOG.info("plan-driven step {}/{} type={} desc='{}' sessionId={}",
+                    steps, plan.steps().size(), planStep.type(), planStep.description(), session.getId());
+
+            ChatResponse response = callModelWithRetry(model, ChatRequest.builder()
+                    .messages(messages)
+                    .tools(switch (planStep.type()) {
+                        case "tool" -> specs;
+                        default -> List.of(); // "think" and "respond" don't expose tools
+                    })
+                    .model(modelOptions.model())
+                    .temperature(modelOptions.temperature())
+                    .maxTokens(modelOptions.maxTokens())
+                    .build(), session.getId(), steps);
+
+            if (response == null) {
+                ChatModel fallback = resolveFallbackModel(model);
+                if (fallback != null && timeBudgetRemains(runStartNanos, totalTimeoutSeconds)) {
+                    model = fallback;
+                    response = callModelWithRetry(model, ChatRequest.builder()
+                            .messages(messages)
+                            .tools(switch (planStep.type()) {
+                                case "tool" -> specs;
+                                default -> List.of();
+                            })
+                            .model(modelOptions.model())
+                            .temperature(modelOptions.temperature())
+                            .maxTokens(modelOptions.maxTokens())
+                            .build(), session.getId(), steps);
+                }
+                if (response == null) {
+                    answer = "模型调用失败（已按策略重试），本次运行结束";
+                    finishReason = "model_error";
+                    break;
+                }
+            }
+            publish(TOPIC_AFTER_MODEL_CALL, session.getId(), response);
+            usageLedger.record(response.usage());
+            publish("cache.usage", session.getId(), usageLedger.snapshot());
+
+            if (response.hasToolCalls() && "tool".equals(planStep.type())) {
+                // Execute tool calls (reuses the same parallel execution logic)
+                messages.add(Message.assistant(response.content(), response.toolCalls()));
+                List<String> stepResults = new ArrayList<>();
+                record ReadyCall(ToolCall call, Map<String, Object> arguments, Map<String, Object> params) {}
+                List<ReadyCall> readyCalls = new ArrayList<>();
+
+                for (ToolCall call : response.toolCalls()) {
+                    ParsedArguments parsed = parseArguments(call.arguments());
+                    if (parsed.error() != null) {
+                        String content = "ERROR: 工具参数不是合法 JSON: " + parsed.error();
+                        toolUsed = true;
+                        hadError = true;
+                        stepResults.add(call.name() + "\n" + content);
+                        messages.add(Message.tool(call.id(), call.name(), content));
+                        publish(TOPIC_TOOL_AFTER, session.getId(), Map.of("tool", call.name(), "result", content));
+                        continue;
+                    }
+                    boolean permitted = descriptors.stream()
+                            .anyMatch(d -> d.name().equals(call.name()));
+                    if (!permitted) {
+                        String content = "ERROR: Tool '" + call.name() + "' is not enabled";
+                        stepResults.add(call.name() + "\n" + content);
+                        messages.add(Message.tool(call.id(), call.name(), content));
+                        publish(TOPIC_TOOL_AFTER, session.getId(), Map.of("tool", call.name(), "result", content));
+                        continue;
+                    }
+                    InteractionHandler handler = request.interactionHandler();
+                    if (requiresApproval(call.name()) && handler != null) {
+                        String desc = formatToolCall(call.name(), parsed.arguments());
+                        if (!handler.confirm("工具执行授权", "即将执行: " + call.name() + "\n" + desc)) {
+                            String content = "用户拒绝了工具执行: " + call.name();
+                            stepResults.add(call.name() + "\n" + content);
+                            messages.add(Message.tool(call.id(), call.name(), content));
+                            publish(TOPIC_TOOL_AFTER, session.getId(), Map.of("tool", call.name(), "result", content));
+                            continue;
+                        }
+                    }
+                    Map<String, Object> params = new LinkedHashMap<>();
+                    params.put("tool", call.name());
+                    params.put("arguments", parsed.arguments());
+                    readyCalls.add(new ReadyCall(call, parsed.arguments(), params));
+                }
+
+                // Execute ready calls (single = direct, multiple = parallel)
+                if (readyCalls.size() == 1) {
+                    ReadyCall rc = readyCalls.get(0);
+                    ActionResult action = actionExecutor.execute(
+                            new PlanStep(steps, "tool", rc.call.name(), rc.params),
+                            new ExecutionContext(session.getId(), messages, descriptors, toolInvoker, model,
+                                    effectiveScope, sandboxAttrs, toolPermission));
+                    collectToolResult(rc.call, action, stepResults, messages, session.getId());
+                    toolUsed = true;
+                    hadError = hadError || !action.success();
+                    answer = action.success() ? action.output() : "ERROR: " + action.output();
+                } else if (readyCalls.size() > 1) {
+                    List<CompletableFuture<ActionResult>> futures = new ArrayList<>();
+                    for (ReadyCall rc : readyCalls) {
+                        final PlanStep ps = new PlanStep(steps, "tool", rc.call.name(), rc.params);
+                        final ExecutionContext ctx = new ExecutionContext(
+                                session.getId(), messages, descriptors, toolInvoker, model,
+                                effectiveScope, sandboxAttrs, toolPermission);
+                        futures.add(CompletableFuture.supplyAsync(
+                                () -> actionExecutor.execute(ps, ctx), toolExecutor));
+                    }
+                    for (int i = 0; i < readyCalls.size(); i++) {
+                        try {
+                            ActionResult action = futures.get(i).join();
+                            collectToolResult(readyCalls.get(i).call, action, stepResults, messages, session.getId());
+                            toolUsed = true;
+                            hadError = hadError || !action.success();
+                            answer = action.success() ? action.output() : "ERROR: " + action.output();
+                        } catch (Exception e) {
+                            ToolCall call = readyCalls.get(i).call;
+                            String content = "ERROR: 工具执行异常: " + e.getMessage();
+                            stepResults.add(call.name() + "\n" + content);
+                            messages.add(Message.tool(call.id(), call.name(), content));
+                            publish(TOPIC_TOOL_AFTER, session.getId(), Map.of("tool", call.name(), "result", content));
+                            hadError = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // "think" and "respond" steps: the model's text output is the result
+            String stepOutput = response.content();
+            if (stepOutput == null || stepOutput.isBlank()) {
+                stepOutput = "[步骤 " + planStep.type() + " 未产生输出]";
+            }
+            if ("respond".equals(planStep.type())) {
+                answer = stepOutput;
+                finishReason = response.finishReason() == null ? "stop" : response.finishReason();
+                messages.add(Message.assistant(answer, List.of()));
+            } else {
+                // "think" step: append as system context for subsequent steps
+                messages.add(Message.system("思考步骤: " + stepOutput));
+                answer = stepOutput;
+            }
+        }
+
+        if (answer == null) {
+            answer = "计划执行完毕，未得到最终回复";
+            finishReason = "plan_incomplete";
+        }
+
+        LOG.info("session usage summary sessionId={} {}", session.getId(), usageLedger.snapshot());
+        persist(session, request.input(), answer);
+        publish(TOPIC_SESSION_END, session.getId(), answer);
+
+        // Auto fact extraction in plan-driven mode too
+        if (definition.isAutoFactExtraction() && factExtractor != null && memoryStore != null
+                && answer != null && !answer.isBlank()) {
+            try {
+                List<SemanticFact> facts = factExtractor.extract(
+                        session.getId(), effectiveScope, request.input(), answer);
+                if (!facts.isEmpty()) {
+                    for (SemanticFact fact : facts) {
+                        memoryStore.writeFact(fact);
+                    }
+                    LOG.info("auto fact extraction: {} facts written. sessionId={}",
+                            facts.size(), session.getId());
+                }
+            } catch (Exception e) {
+                LOG.warn("auto fact extraction failed. sessionId={}", session.getId(), e);
+            }
+        }
+
         return new AgentResponse(session.getId(), answer, messages, steps, finishReason);
     }
 
@@ -826,6 +1154,11 @@ public class DefaultAgentRuntime implements AgentRuntime {
     private record ParsedArguments(Map<String, Object> arguments, String error) {
     }
 
+    @Override
+    public void destroy() {
+        toolExecutor.shutdownNow();
+    }
+
     private static final int MODEL_MAX_ATTEMPTS = 3;
     private static final long MODEL_RETRY_BASE_DELAY_MS = 500;
     private static final long MODEL_RETRY_MAX_DELAY_MS = 8000;
@@ -913,6 +1246,28 @@ public class DefaultAgentRuntime implements AgentRuntime {
                 + "\n\n<system-reminder>该工具结果共 " + content.length()
                 + " 字符，为控制上下文长度已截断，完整内容已存入长期记忆。"
                 + "调用 memory_search 工具（关键词如 \"" + toolName + "\"）可取回。</system-reminder>";
+    }
+
+    /** Finds the index of the last USER-role message in the list, or -1 if none. */
+    private int findLastUserIndex(List<Message> messages) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i).role() == Role.USER) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** Collects a tool execution result into step results, messages and event bus. */
+    private void collectToolResult(ToolCall call, ActionResult action,
+            List<String> stepResults, List<Message> messages, String sessionId) {
+        LOG.debug("tool executed name={} sessionId={} success={}",
+                call.name(), sessionId, action.success());
+        String content = action.success() ? action.output() : "ERROR: " + action.output();
+        content = externalizeLongResult(sessionId, call.name(), content);
+        stepResults.add(call.name() + "\n" + content);
+        messages.add(Message.tool(call.id(), call.name(), content));
+        publish(TOPIC_TOOL_AFTER, sessionId, Map.of("tool", call.name(), "result", content));
     }
 
     /** Fallback tier lookup: configured, present in the models map, and not the current model. */

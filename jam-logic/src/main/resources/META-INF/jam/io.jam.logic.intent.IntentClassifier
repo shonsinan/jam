@@ -1,1 +1,2 @@
 rule=io.jam.logic.intent.RuleIntentClassifier
+llm=io.jam.logic.intent.LlmIntentClassifier

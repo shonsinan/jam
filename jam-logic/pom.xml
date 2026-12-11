@@ -33,6 +33,12 @@
             <version>${project.version}</version>
         </dependency>
         <dependency>
+            <groupId>io.jam</groupId>
+            <artifactId>jam-knowledge</artifactId>
+            <version>${project.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
         </dependency>
